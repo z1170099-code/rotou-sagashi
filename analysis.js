@@ -1,0 +1,474 @@
+/* 露頭さがし：計算の部分（Web Worker の中で動く）
+ *
+ * app.js がこの関数を文字にして Blob から Worker を作る。
+ * 別ファイルの Worker にしないのは、PC で index.html をダブルクリックして開いた
+ * （file://）ときにも動かすため。
+ *
+ * 受け取るもの（cmd:'load'）
+ *   W, H     … 格子の大きさ（周りに 300 m の余白を含む）
+ *   res      … 1 マスの大きさ（m）
+ *   inner    … 余白を除いた「さがす範囲」 {x0,y0,x1,y1}
+ *   elev     … 標高（Float32Array、データなしは NaN。海の上もデータなし）
+ *   road, rock, earth, water … 地理院ベクトルの線を塗った印（Uint8Array）
+ *   chanArea … 沢とみなす集水面積（m²）
+ */
+function ROTOU_WORKER() {
+  'use strict';
+  let G = null;
+  const post = (m, t) => self.postMessage(m, t || []);
+  const prog = (text) => post({ cmd: 'progress', text });
+  const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+  const ramp = (v, a, b) => clamp01((v - a) / (b - a));
+  const DX = [-1, 0, 1, -1, 1, -1, 0, 1];
+  const DY = [-1, -1, -1, 0, 0, 1, 1, 1];
+
+  self.onmessage = (e) => {
+    const m = e.data;
+    try {
+      if (m.cmd === 'load') {
+        prepare(m);
+        const img = G.rrimImg; G.rrimImg = null;
+        post({ cmd: 'loaded', rrim: img, iw: G.iw, ih: G.ih, stats: G.stats }, [img.buffer]);
+      } else if (m.cmd === 'score') {
+        if (!G) throw new Error('NO_DATA');
+        const r = score(m.opt);
+        post(Object.assign({ cmd: 'scored' }, r), [r.heat.buffer]);
+      } else if (m.cmd === 'ping') {
+        post({ cmd: 'pong', ready: !!G, key: G ? G.key : null });
+      }
+    } catch (err) {
+      post({ cmd: 'error', msg: String((err && err.stack) || err) });
+    }
+  };
+
+  /* ---------- 小さな二分ヒープ（優先度つき待ち行列） ---------- */
+  function Heap(cap) { this.k = new Float64Array(cap); this.v = new Int32Array(cap); this.n = 0; }
+  Heap.prototype.push = function (key, val) {
+    let i = this.n++;
+    const k = this.k, v = this.v;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (k[p] <= key) break;
+      k[i] = k[p]; v[i] = v[p]; i = p;
+    }
+    k[i] = key; v[i] = val;
+  };
+  Heap.prototype.pop = function () {
+    const k = this.k, v = this.v;
+    const top = v[0];
+    const n = --this.n;
+    if (n > 0) {
+      const key = k[n], val = v[n];
+      let i = 0;
+      for (;;) {
+        const l = 2 * i + 1;
+        if (l >= n) break;
+        const r = l + 1;
+        const c = (r < n && k[r] < k[l]) ? r : l;
+        if (k[c] >= key) break;
+        k[i] = k[c]; v[i] = v[c]; i = c;
+      }
+      k[i] = key; v[i] = val;
+    }
+    return top;
+  };
+
+  /* ---------- いちばん近い「印」までの距離（マス単位）と、その印の位置 ----------
+     2 回の走査で近い印の番号を伝えていく方法（8SSEDT に近い）。誤差は 1 マス以下。 */
+  function edt(W, H, mask) {
+    const n = W * H, INF = 3e38;
+    const src = new Int32Array(n).fill(-1);
+    const d = new Float32Array(n).fill(INF);
+    let any = false;
+    for (let i = 0; i < n; i++) if (mask[i]) { src[i] = i; d[i] = 0; any = true; }
+    if (any) {
+      const tryN = (i, x, y, j) => {
+        const s = src[j];
+        if (s < 0) return;
+        const dx = x - (s % W), dy = y - ((s / W) | 0);
+        const dd = dx * dx + dy * dy;
+        if (dd < d[i]) { d[i] = dd; src[i] = s; }
+      };
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          const i = y * W + x;
+          if (x > 0) tryN(i, x, y, i - 1);
+          if (y > 0) {
+            tryN(i, x, y, i - W);
+            if (x > 0) tryN(i, x, y, i - W - 1);
+            if (x < W - 1) tryN(i, x, y, i - W + 1);
+          }
+        }
+        for (let x = W - 1; x >= 0; x--) { const i = y * W + x; if (x < W - 1) tryN(i, x, y, i + 1); }
+      }
+      for (let y = H - 1; y >= 0; y--) {
+        for (let x = W - 1; x >= 0; x--) {
+          const i = y * W + x;
+          if (x < W - 1) tryN(i, x, y, i + 1);
+          if (y < H - 1) {
+            tryN(i, x, y, i + W);
+            if (x < W - 1) tryN(i, x, y, i + W + 1);
+            if (x > 0) tryN(i, x, y, i + W - 1);
+          }
+        }
+        for (let x = 0; x < W; x++) { const i = y * W + x; if (x > 0) tryN(i, x, y, i - 1); }
+      }
+    }
+    for (let i = 0; i < n; i++) d[i] = d[i] >= INF ? 1e9 : Math.sqrt(d[i]);
+    return { d, src };
+  }
+
+  /* ---------- 下ごしらえ（範囲を読み込んだときに 1 回だけ） ---------- */
+  function prepare(m) {
+    const W = m.W, H = m.H, res = m.res, inner = m.inner, elev = m.elev;
+    const n = W * H;
+    const t0 = Date.now();
+
+    // 1) 傾斜（Horn の方法、3×3 マス）
+    prog('傾斜を計算しています');
+    const slope = new Float32Array(n).fill(NaN);
+    const k8 = 1 / (8 * res);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = y * W + x;
+        const z0 = elev[i];
+        if (z0 !== z0) continue;
+        const g = (dx, dy) => {
+          const xx = x + dx, yy = y + dy;
+          if (xx < 0 || yy < 0 || xx >= W || yy >= H) return z0;
+          const v = elev[yy * W + xx];
+          return v !== v ? z0 : v;
+        };
+        const a = g(-1, -1), b = g(0, -1), c = g(1, -1), d = g(-1, 0), f = g(1, 0), gg = g(-1, 1), h = g(0, 1), ii = g(1, 1);
+        const dzdx = ((c + 2 * f + ii) - (a + 2 * d + gg)) * k8;
+        const dzdy = ((gg + 2 * h + ii) - (a + 2 * b + c)) * k8;
+        slope[i] = Math.atan(Math.sqrt(dzdx * dzdx + dzdy * dzdy)) * 57.29578;
+      }
+    }
+
+    // 2) 水の流れ（くぼ地を埋めながら低い所から順にたどる Priority-Flood 法）
+    //    それぞれのマスは「自分を見つけたとなりのマス」へ流れる。たどった順の逆に足せば集水面積になる。
+    prog('水の集まり方（沢）を計算しています');
+    const recv = new Int32Array(n).fill(-1);
+    const order = new Int32Array(n);
+    let no = 0;
+    {
+      const closed = new Uint8Array(n);
+      const F = new Float64Array(n);
+      const heap = new Heap(n);
+      const pit = new Int32Array(n);
+      let ph = 0, pt = 0;
+      for (let i = 0; i < n; i++) if (elev[i] !== elev[i]) closed[i] = 1;
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          const i = y * W + x;
+          if (closed[i]) continue;
+          let edge = x === 0 || y === 0 || x === W - 1 || y === H - 1;
+          if (!edge) {
+            for (let k = 0; k < 8; k++) { const j = i + DY[k] * W + DX[k]; if (elev[j] !== elev[j]) { edge = true; break; } }
+          }
+          if (edge) { closed[i] = 1; F[i] = elev[i]; heap.push(F[i], i); }
+        }
+      }
+      while (ph < pt || heap.n > 0) {
+        const c = ph < pt ? pit[ph++] : heap.pop();
+        order[no++] = c;
+        const cx = c % W, cy = (c / W) | 0, fc = F[c];
+        for (let k = 0; k < 8; k++) {
+          const nx = cx + DX[k], ny = cy + DY[k];
+          if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+          const j = ny * W + nx;
+          if (closed[j]) continue;
+          closed[j] = 1;
+          recv[j] = c;
+          const e = elev[j];
+          if (e <= fc) { F[j] = fc + 1e-6; pit[pt++] = j; }
+          else { F[j] = e; heap.push(e, j); }
+        }
+      }
+    }
+    const acc = new Float32Array(n);
+    for (let k = no - 1; k >= 0; k--) {
+      const c = order[k];
+      acc[c] += 1;
+      const r = recv[c];
+      if (r >= 0) acc[r] += acc[c];
+    }
+
+    // 3) 沢（集水面積が chanArea 以上のマス）と、地形図の川
+    const chanCells = m.chanArea / (res * res);
+    const chan = new Uint8Array(n);
+    let nChan = 0;
+    for (let i = 0; i < n; i++) if ((acc[i] >= chanCells && elev[i] === elev[i]) || m.water[i]) { chan[i] = 1; nChan++; }
+
+    // 4) 道路・沢・崖記号・海からの距離
+    prog('道路・沢・崖・海からの距離を計算しています');
+    const road = edt(W, H, m.road);
+    const ch = edt(W, H, chan);
+    const rockD = edt(W, H, m.rock).d;
+    const earthD = edt(W, H, m.earth).d;
+    const seaMask = new Uint8Array(n);
+    let nSea = 0;
+    for (let i = 0; i < n; i++) if (elev[i] !== elev[i]) { seaMask[i] = 1; nSea++; }
+    const seaD = edt(W, H, seaMask).d;
+
+    // 5) 山地らしさ：約 200 m 四方の起伏（最高と最低の差）
+    const B = Math.max(2, Math.round(40 / res));
+    const bw = Math.ceil(W / B), bh = Math.ceil(H / B);
+    const bmin = new Float32Array(bw * bh).fill(Infinity);
+    const bmax = new Float32Array(bw * bh).fill(-Infinity);
+    for (let y = 0; y < H; y++) {
+      const by = (y / B) | 0;
+      for (let x = 0; x < W; x++) {
+        const v = elev[y * W + x];
+        if (v !== v) continue;
+        const b = by * bw + ((x / B) | 0);
+        if (v < bmin[b]) bmin[b] = v;
+        if (v > bmax[b]) bmax[b] = v;
+      }
+    }
+    const mount = new Float32Array(bw * bh);
+    const relief = new Float32Array(bw * bh);
+    for (let by = 0; by < bh; by++) {
+      for (let bx = 0; bx < bw; bx++) {
+        let lo = Infinity, hi = -Infinity;
+        for (let dy = -2; dy <= 2; dy++) {
+          const yy = by + dy; if (yy < 0 || yy >= bh) continue;
+          for (let dx = -2; dx <= 2; dx++) {
+            const xx = bx + dx; if (xx < 0 || xx >= bw) continue;
+            const b = yy * bw + xx;
+            if (bmin[b] < lo) lo = bmin[b];
+            if (bmax[b] > hi) hi = bmax[b];
+          }
+        }
+        const r = hi > lo ? hi - lo : 0;
+        relief[by * bw + bx] = r;
+        mount[by * bw + bx] = ramp(r, 15, 40);
+      }
+    }
+
+    // 6) 「赤色立体地図ふう」の絵（さがす範囲だけ）
+    //    赤み＝傾斜、明るさ＝まわり約 20 m の平均より高いか低いか（尾根は明るく、谷は暗く）
+    prog('赤色立体ふうの絵を作っています');
+    const iw = inner.x1 - inner.x0, ih = inner.y1 - inner.y0;
+    const rrimImg = new Uint8ClampedArray(iw * ih * 4);
+    {
+      const r = Math.max(2, Math.round(20 / res));
+      const W1 = W + 1;
+      const Sx = new Float64Array(W1 * (H + 1));
+      const Cn = new Int32Array(W1 * (H + 1));
+      for (let y = 0; y < H; y++) {
+        let rs = 0, rc = 0;
+        for (let x = 0; x < W; x++) {
+          const v = elev[y * W + x];
+          if (v === v) { rs += v; rc++; }
+          Sx[(y + 1) * W1 + x + 1] = Sx[y * W1 + x + 1] + rs;
+          Cn[(y + 1) * W1 + x + 1] = Cn[y * W1 + x + 1] + rc;
+        }
+      }
+      for (let yy = 0; yy < ih; yy++) {
+        const y = yy + inner.y0;
+        const y0 = Math.max(0, y - r), y1 = Math.min(H, y + r + 1);
+        for (let xx = 0; xx < iw; xx++) {
+          const x = xx + inner.x0;
+          const i = y * W + x, o = (yy * iw + xx) * 4;
+          const v = elev[i];
+          if (v !== v) { rrimImg[o + 3] = 0; continue; }
+          const x0 = Math.max(0, x - r), x1 = Math.min(W, x + r + 1);
+          const s = Sx[y1 * W1 + x1] - Sx[y0 * W1 + x1] - Sx[y1 * W1 + x0] + Sx[y0 * W1 + x0];
+          const c = Cn[y1 * W1 + x1] - Cn[y0 * W1 + x1] - Cn[y1 * W1 + x0] + Cn[y0 * W1 + x0];
+          const dv = v - s / c;
+          const S = clamp01(slope[i] / 45);
+          const L = clamp01(0.5 + dv / 8);
+          const k = 0.22 + 0.78 * Math.pow(L, 0.9);
+          rrimImg[o] = 255 * k;
+          rrimImg[o + 1] = 255 * (1 - 0.86 * S) * k;
+          rrimImg[o + 2] = 255 * (1 - 0.9 * S) * k;
+          rrimImg[o + 3] = 255;
+        }
+      }
+    }
+
+    let nValid = 0;
+    for (let yy = inner.y0; yy < inner.y1; yy++) for (let xx = inner.x0; xx < inner.x1; xx++) if (elev[yy * W + xx] === elev[yy * W + xx]) nValid++;
+
+    G = {
+      key: m.key, W, H, res, inner, iw, ih, elev, slope, acc,
+      roadD: road.d, roadSrc: road.src, chanD: ch.d, chanSrc: ch.src, water: m.water,
+      rockD, earthD, seaD, mount, relief, B, bw, rrimImg,
+      stats: { ms: Date.now() - t0, nChan, nSea, landFrac: nValid / (iw * ih) },
+    };
+  }
+
+  /* ---------- 1 マスの手がかり（0〜1） ----------
+     out[0] 岩がけ記号, [1] 土がけ記号, [2] 道路の切土, [3] 沢沿い, [4] 海食崖, [5] 山地の急斜面 */
+  function cueAt(i, out) {
+    for (let k = 0; k < 6; k++) out[k] = 0;
+    const sl = G.slope[i];
+    if (sl !== sl) return false;
+    const res = G.res, W = G.W;
+    const dRock = G.rockD[i] * res;
+    out[0] = dRock <= 8 ? 1 : 1 - ramp(dRock, 8, 20);
+    const dEarth = G.earthD[i] * res;
+    out[1] = dEarth <= 8 ? 1 : 1 - ramp(dEarth, 8, 20);
+    const dRoad = G.roadD[i] * res;
+    if (dRoad <= 40) {
+      const s = G.roadSrc[i];
+      const h = G.elev[i] - G.elev[s];
+      if (h === h) out[2] = (1 - ramp(dRoad, 25, 40)) * ramp(sl, 30, 45) * ramp(h, 1.5, 5);
+    }
+    const x = i % W, y = (i / W) | 0;
+    const M = G.mount[((y / G.B) | 0) * G.bw + ((x / G.B) | 0)];
+    const dC = G.chanD[i] * res;
+    if (dC <= 25) {
+      const s = G.chanSrc[i];
+      const A = G.water[s] ? 1e6 : G.acc[s] * res * res;
+      const st = 0.5 + 0.5 * ramp(Math.log10(A), 4.3, 5.7);
+      out[3] = (1 - ramp(dC, 10, 25)) * ramp(sl, 25, 40) * M * st;
+    }
+    const dS = G.seaD[i] * res;
+    out[4] = (1 - ramp(dS, 40, 100)) * ramp(sl, 25, 40);
+    out[5] = ramp(sl, 35, 55) * M;
+    return true;
+  }
+
+  function aspectAt(x, y) {
+    const W = G.W, H = G.H, e = G.elev;
+    const at = (xx, yy) => {
+      xx = Math.max(0, Math.min(W - 1, xx)); yy = Math.max(0, Math.min(H - 1, yy));
+      return e[yy * W + xx];
+    };
+    const r = 2;
+    let gx = 0, gy = 0, cnt = 0;
+    for (let d = -1; d <= 1; d++) {
+      const a = at(x + r, y + d) - at(x - r, y + d);
+      const b = at(x + d, y + r) - at(x + d, y - r);
+      if (a === a && b === b) { gx += a; gy += b; cnt++; }
+    }
+    if (!cnt) return NaN;
+    const gE = gx / cnt, gS = gy / cnt;
+    if (Math.abs(gE) + Math.abs(gS) < 1e-6) return NaN;
+    // 下り坂の向き = 斜面が向いている方角（北から時計回り）
+    return (Math.atan2(-gE, gS) * 57.29578 + 360) % 360;
+  }
+
+  /* ---------- 点数と候補 ---------- */
+  function score(opt) {
+    const { W, iw, ih, inner, res } = G;
+    const w = opt.w;
+    const wv = [w.cliff, w.cliff * 0.6, w.road, w.stream, w.sea, w.steep];
+    const thr = opt.thr;
+    const sc = new Float32Array(iw * ih);
+    const heat = new Uint8ClampedArray(iw * ih * 4);
+    const cu = new Float32Array(6);
+    let above = 0;
+    for (let yy = 0; yy < ih; yy++) {
+      for (let xx = 0; xx < iw; xx++) {
+        const i = (yy + inner.y0) * W + (xx + inner.x0);
+        const k = yy * iw + xx;
+        if (!cueAt(i, cu)) { sc[k] = -1; continue; }
+        let p = 1;
+        for (let c = 0; c < 6; c++) p *= 1 - wv[c] * cu[c];
+        const s = 1 - p;
+        sc[k] = s;
+        if (s >= thr) above++;
+        if (s >= 0.25) {
+          const t = ramp(s, 0.25, 0.95);
+          const o = k * 4;
+          // 黄 → だいだい → 赤 → 赤紫
+          let r, g, b;
+          if (t < 0.5) { const u = t / 0.5; r = 255; g = 225 - 95 * u; b = 0; }
+          else if (t < 0.85) { const u = (t - 0.5) / 0.35; r = 255 - 25 * u; g = 130 - 130 * u; b = 0; }
+          else { const u = (t - 0.85) / 0.15; r = 230 - 50 * u; g = 0; b = 120 * u; }
+          heat[o] = r; heat[o + 1] = g; heat[o + 2] = b; heat[o + 3] = 70 + 170 * t;
+        }
+      }
+    }
+
+    // 候補：点数の高いマスから順に、ほかの候補と minSep 以上はなれたものを選ぶ
+    const idx = [];
+    for (let k = 0; k < sc.length; k++) if (sc[k] >= thr) idx.push(k);
+    idx.sort((a, b) => sc[b] - sc[a]);
+    const sep = opt.minSep / res, sep2 = sep * sep;
+    const cell = Math.max(1, sep);
+    const hash = new Map();
+    const picks = [];
+    const limit = opt.maxN * 3;
+    for (const k of idx) {
+      const x = k % iw, y = (k / iw) | 0;
+      const hx = Math.floor(x / cell), hy = Math.floor(y / cell);
+      let ok = true;
+      for (let a = -1; a <= 1 && ok; a++) {
+        for (let b = -1; b <= 1 && ok; b++) {
+          const L = hash.get((hx + a) + ',' + (hy + b));
+          if (!L) continue;
+          for (const p of L) { const dx = p[0] - x, dy = p[1] - y; if (dx * dx + dy * dy < sep2) { ok = false; break; } }
+        }
+      }
+      if (!ok) continue;
+      const key = hx + ',' + hy;
+      if (!hash.has(key)) hash.set(key, []);
+      hash.get(key).push([x, y]);
+      picks.push(k);
+      if (picks.length >= limit) break;
+    }
+
+    const rpx = Math.max(2, Math.round(30 / res));
+    const ranked = picks.map((k) => {
+      const x = k % iw, y = (k / iw) | 0;
+      let cnt = 0;
+      for (let dy = -rpx; dy <= rpx; dy++) {
+        const yy = y + dy; if (yy < 0 || yy >= ih) continue;
+        for (let dx = -rpx; dx <= rpx; dx++) {
+          const xx = x + dx; if (xx < 0 || xx >= iw) continue;
+          if (dx * dx + dy * dy > rpx * rpx) continue;
+          if (sc[yy * iw + xx] >= thr) cnt++;
+        }
+      }
+      const area = cnt * res * res;
+      const rankKey = 0.85 * sc[k] + 0.15 * ramp(Math.log10(Math.max(1, area)), Math.log10(25), Math.log10(3000));
+      return { k, x, y, area, rankKey };
+    });
+    ranked.sort((a, b) => b.rankKey - a.rankKey);
+    const top = ranked.slice(0, opt.maxN);
+
+    const cands = top.map((p) => {
+      const gx = p.x + inner.x0, gy = p.y + inner.y0;
+      const i = gy * W + gx;
+      // 理由は、まわり 3 マスの中でいちばん強い値を使う（点の位置が 1 マスずれても説明が変わらないように）
+      const best = [0, 0, 0, 0, 0, 0];
+      for (let dy = -3; dy <= 3; dy++) {
+        for (let dx = -3; dx <= 3; dx++) {
+          const xx = gx + dx, yy = gy + dy;
+          if (xx < inner.x0 || yy < inner.y0 || xx >= inner.x1 || yy >= inner.y1) continue;
+          if (cueAt(yy * W + xx, cu)) for (let c = 0; c < 6; c++) if (wv[c] * cu[c] > best[c]) best[c] = wv[c] * cu[c];
+        }
+      }
+      // 道路：いちばん近い道路の点
+      const rd = G.roadD[i] * res;
+      let rx = -1, ry = -1, hRoad = NaN;
+      if (G.roadSrc[i] >= 0 && rd < 5000) {
+        const s = G.roadSrc[i];
+        rx = s % W; ry = (s / W) | 0;
+        hRoad = G.elev[i] - G.elev[s];
+      }
+      // 沢：いちばん近い沢の集水面積
+      let chanA = 0;
+      const cd = G.chanD[i] * res;
+      if (G.chanSrc[i] >= 0 && cd <= 40) {
+        const s = G.chanSrc[i];
+        chanA = G.water[s] ? -1 : G.acc[s] * res * res;
+      }
+      const bi = ((gy / G.B) | 0) * G.bw + ((gx / G.B) | 0);
+      return {
+        x: gx, y: gy, score: sc[p.k], rankKey: p.rankKey, area: p.area,
+        cues: best,
+        elev: G.elev[i], slope: G.slope[i], aspect: aspectAt(gx, gy),
+        roadD: rd < 5000 ? rd : null, rx, ry, hRoad: hRoad === hRoad ? hRoad : null,
+        chanA, chanD: cd, seaD: G.seaD[i] >= 1e8 ? null : G.seaD[i] * res, relief: G.relief[bi],
+      };
+    });
+
+    return { heat, iw, ih, cands, above, total: sc.length };
+  }
+}

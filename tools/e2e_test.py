@@ -1,0 +1,366 @@
+# -*- coding: utf-8 -*-
+"""露頭さがしを、使う人と同じ操作でひととおり試す（Playwright + PC の Edge）
+
+使い方:  python tools/e2e_test.py [出力フォルダ]
+  画面の写真・書き出したファイル・結果の一覧（results.json）を出力フォルダに置く。
+  ネット（地理院タイル・産総研）につながっている必要がある。
+"""
+import io, json, os, socket, subprocess, sys, time, zipfile, xml.etree.ElementTree as ET
+from playwright.sync_api import sync_playwright
+from PIL import Image, ImageDraw
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "_e2e")
+os.makedirs(OUT, exist_ok=True)
+GEOMAP = os.path.join(os.path.dirname(ROOT), "地質図作成アプリ", "index.html")
+ARGS = ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"]
+HAKU = (35.4975, 133.048)   # 白鹿山・法吉町
+R = []
+
+
+def check(scene, name, ok, detail=""):
+    R.append((scene, name, bool(ok), str(detail)))
+    print(("  OK " if ok else "  NG ") + f"[{scene}] {name}  {detail}", flush=True)
+
+
+def free_port():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
+
+
+def test_photo(path):
+    im = Image.new("RGB", (2400, 1800), (150, 120, 90))
+    d = ImageDraw.Draw(im)
+    for i in range(0, 1800, 90):
+        d.rectangle([0, i, 2400, i + 40], fill=(190, 160, 120))
+    im.save(path, quality=90)
+
+
+def errors_of(logs):
+    return [l for l in logs if l.startswith("PAGEERROR") or (l.startswith("error") and "404" not in l and "Failed to load resource" not in l)]
+
+
+def main():
+    port = free_port()
+    srv = subprocess.Popen([sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"], cwd=ROOT,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(1.0)
+    base = f"http://127.0.0.1:{port}/index.html"
+    photo = os.path.join(OUT, "test_photo.jpg"); test_photo(photo)
+    try:
+        with sync_playwright() as p:
+            br = p.chromium.launch(channel="msedge", headless=True, args=ARGS)
+            run_pc(br, base, photo)
+            run_phone(br, base)
+            run_offline(br, base)
+            run_geomap(br)
+            br.close()
+    finally:
+        srv.terminate()
+    ok = sum(1 for r in R if r[2])
+    print(f"\n{ok} / {len(R)} OK")
+    json.dump([dict(scene=a, name=b, ok=c, detail=d) for a, b, c, d in R], open(os.path.join(OUT, "results.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    sys.exit(0 if ok == len(R) else 1)
+
+
+def ready(pg):
+    pg.wait_for_function("window.__rotouReady === true", timeout=60000)
+
+
+def search(pg, timeout=240000):
+    before = pg.evaluate("window.__rotou.plan ? window.__rotou.plan.made : 0")
+    pg.click("#btnSearch")
+    pg.wait_for_function(f"window.__rotou.plan && window.__rotou.plan.made !== {before} && !document.querySelector('#btnSearch').disabled", timeout=timeout)
+
+
+def dl(pg, sel, name):
+    with pg.expect_download(timeout=30000) as d:
+        pg.click(sel)
+    path = os.path.join(OUT, name)
+    d.value.save_as(path)
+    return path
+
+
+def dlg_click(pg, label):
+    pg.wait_for_selector("#dlg[open]", timeout=10000)
+    pg.click(f"#dlgBtns button:has-text('{label}')")
+
+
+# ------------------------------------------------------------------ PC
+def run_pc(br, base, photo):
+    S = "PC"
+    ctx = br.new_context(viewport={"width": 1400, "height": 900}, geolocation={"latitude": 35.4990, "longitude": 133.0530, "accuracy": 8},
+                         permissions=["geolocation"], accept_downloads=True)
+    pg = ctx.new_page()
+    logs = []
+    pg.on("console", lambda m: logs.append(f"{m.type}: {m.text}"))
+    pg.on("pageerror", lambda e: logs.append(f"PAGEERROR: {e}"))
+    pg.goto(f"{base}?at={HAKU[0]},{HAKU[1]},14.5")
+    ready(pg)
+    check(S, "開く", True)
+
+    # 地名検索
+    pg.fill("#q", "白鹿山"); pg.press("#q", "Enter")
+    pg.wait_for_selector("#results div[data-i]", timeout=20000)
+    n_res = pg.locator("#results div[data-i]").count()
+    pg.click("#results div[data-i] >> nth=0"); time.sleep(1.8)
+    c = pg.evaluate("[window.__rotou.map.getCenter().lat, window.__rotou.map.getCenter().lng]")
+    check(S, "地名検索（白鹿山）", n_res > 0 and abs(c[0] - 35.499) < 0.01 and abs(c[1] - 133.054) < 0.01, f"候補 {n_res}・中心 {c[0]:.4f},{c[1]:.4f}")
+    pg.evaluate(f"window.__rotou.map.jumpTo({{center:[{HAKU[1]},{HAKU[0]}], zoom:14.5}})"); time.sleep(1)
+
+    # さがす
+    t0 = time.time(); search(pg); sec = time.time() - t0
+    plan = pg.evaluate("window.__rotou.plan")
+    n = len(plan["cands"])
+    check(S, "候補をさがす", n >= 10, f"{n} 件・{sec:.1f} 秒・{json.dumps({k: plan['info'][k] for k in ('areaKm2', 'frac5', 'secDem', 'secVec', 'secCalc')}, ensure_ascii=False)}")
+    check(S, "マーカーと一覧の数が合う", pg.locator(".mk").count() == n and pg.locator("#candList li[data-id]").count() == n)
+    check(S, "色の地図が重なる", pg.evaluate("!!window.__rotou.map.getLayer('heat')"))
+    ok_c = all(0 <= c["score"] <= 1 and len(c["cues"]) == 6 and c["elev"] == c["elev"] for c in plan["cands"])
+    check(S, "候補の値がそろっている", ok_c)
+    check(S, "海のない範囲で海の距離が空", all(c["seaD"] is None for c in plan["cands"]))
+    time.sleep(2); pg.screenshot(path=os.path.join(OUT, "pc_01_search.png"))
+
+    # 詳しい画面
+    pg.click("#candList li[data-id] >> nth=0"); time.sleep(1.5)
+    det = pg.inner_text("#candDetail")
+    ge = pg.get_attribute("#candDetail a:has-text('Google Earth')", "href")
+    check(S, "候補の詳しい画面", "この場所を選んだ理由" in det and "標高" in det, det.split("\n")[2] if "\n" in det else det[:60])
+    check(S, "Google Earth のリンク", ge.startswith("https://earth.google.com/web/@") and ge.endswith("t,0r"), ge)
+    sv = pg.locator("#candDetail a:has-text('ストリートビュー')")
+    if sv.count():
+        href = sv.get_attribute("href")
+        check(S, "ストリートビューのリンク", "map_action=pano" in href and "viewpoint=" in href and "heading=" in href, href)
+    gm = pg.get_attribute("#candDetail a:has-text('Google マップ')", "href")
+    check(S, "Google マップの経路リンク", gm.startswith("https://www.google.com/maps/dir/?api=1&destination="), gm)
+    pg.screenshot(path=os.path.join(OUT, "pc_02_detail.png"))
+    first_id = plan["cands"][0]["id"]
+    pg.click("#candStatus button[data-st=star]")
+    pg.fill("#candNote", "試験のメモ"); time.sleep(0.8)
+    saved = pg.evaluate("JSON.parse(localStorage.getItem('rotou.plan.v1')).cands[0]")
+    check(S, "★とメモが保存される", saved["status"] == "star" and saved["note"] == "試験のメモ")
+    check(S, "マーカーに★の印", "st-star" in pg.get_attribute(f".mk.sel", "class"))
+
+    # 立体
+    pg.click("#candDetail button[data-act='3d']"); time.sleep(4)
+    st = pg.evaluate("[!!window.__rotou.map.getTerrain(), window.__rotou.map.getPitch()]")
+    check(S, "アプリの中で立体に", st[0] and st[1] > 50, f"pitch {st[1]:.0f}")
+    pg.screenshot(path=os.path.join(OUT, "pc_03_3d.png"))
+    pg.click("#fab3D"); time.sleep(1.5)
+    check(S, "立体をやめる", not pg.evaluate("!!window.__rotou.map.getTerrain()"))
+
+    # 重みを変えて計算し直す（道路 0）
+    pg.click("#candDetail button[data-act='back']")
+    pg.click("#opts summary")
+    pg.evaluate("() => { const el = document.querySelector('#w_road'); el.value = 0; el.dispatchEvent(new Event('input')); }")
+    t0 = time.time(); pg.click("#btnRescore")
+    pg.wait_for_function(f"window.__rotou.plan.made !== {plan['made']}", timeout=60000); sec = time.time() - t0
+    p2 = pg.evaluate("window.__rotou.plan")
+    road_max = max(c["cues"][2] for c in p2["cands"] if not c.get("kept"))
+    star = [c for c in p2["cands"] if c["id"] == first_id]
+    check(S, "重みを変えて計算し直す（速い）", road_max == 0 and sec < 15, f"{sec:.1f} 秒・道路の手がかり最大 {road_max}")
+    check(S, "★の候補を引きつぐ", len(star) == 1 and star[0]["status"] == "star" and star[0]["note"] == "試験のメモ")
+    pg.click("#btnResetW")
+    pg.click("#btnRescore"); time.sleep(3)
+
+    # 絞り込み
+    pg.click("#candFilter [data-f=star]")
+    check(S, "★だけ表示", pg.locator("#candList li[data-id]").count() == 1)
+    pg.click("#candFilter [data-f=all]")
+
+    # 重ねる地図
+    pg.click("#tabs button[data-tab=layers]")
+    pg.check("#ovRrim"); pg.uncheck("#ovHeat"); time.sleep(2)
+    check(S, "赤色立体ふうを重ねる", pg.evaluate("window.__rotou.map.getLayoutProperty('rrim','visibility')") == "visible")
+    pg.screenshot(path=os.path.join(OUT, "pc_04_rrim.png"))
+    pg.uncheck("#ovRrim"); pg.check("#ovHeat"); pg.check("#ovGeo"); time.sleep(2)
+    box = pg.locator("#map").bounding_box()
+    pg.mouse.click(box["x"] + box["width"] * 0.45, box["y"] + box["height"] * 0.6)
+    try:
+        pg.wait_for_selector(".maplibregl-popup-content", timeout=15000)
+        txt = pg.inner_text(".maplibregl-popup-content")
+    except Exception:
+        txt = ""
+    check(S, "地質図をタップして説明", "シームレス" in txt, txt.replace("\n", " ")[:60])
+    pg.screenshot(path=os.path.join(OUT, "pc_05_geo.png"))
+    pg.uncheck("#ovGeo")
+    pg.keyboard.press("Escape")
+
+    # 記録：候補から
+    pg.click("#tabs button[data-tab=find]")
+    pg.click("#candList li[data-id] >> nth=1"); time.sleep(1)
+    pg.click("#candDetail button[data-act='rec']"); time.sleep(1)
+    check(S, "候補から記録を作る", pg.is_visible("#recEdit") and pg.input_value("#r_no") == "R1")
+    pg.fill("#r_lith", "砂岩泥岩互層"); pg.fill("#r_sd", "N30E40SE"); pg.fill("#r_memo", "層理明瞭\n生痕化石あり")
+    pg.click("#r_status button[data-v=covered]")
+    pg.set_input_files("#r_pick", [photo, photo]); time.sleep(2)
+    check(S, "写真を 2 枚つける", pg.locator("#r_photos img").count() == 2)
+    pg.click("#r_photos button[data-del] >> nth=1"); time.sleep(0.8)
+    check(S, "写真を 1 枚消す", pg.locator("#r_photos img").count() == 1)
+    time.sleep(0.8)
+    rec = pg.evaluate("window.__rotou.recs[0]")
+    cand2 = pg.evaluate(f"window.__rotou.plan.cands.find(c => c.id === '{rec['candId']}')")
+    check(S, "記録の中身", rec["lith"] == "砂岩泥岩互層" and rec["sd"] == "N30E40SE" and rec["status"] == "covered" and len(rec["photos"]) == 1)
+    check(S, "記録の結果が候補にうつる", cand2 and cand2["status"] == "covered")
+    pg.click("#r_status button[data-v=outcrop]"); time.sleep(0.5)
+    pg.click("#btnRecBack")
+
+    # 記録：GPS（現在地）
+    pg.click("#btnRecHere")
+    pg.wait_for_function("window.__rotou.recs.length === 2", timeout=30000); time.sleep(0.8)
+    r2 = pg.evaluate("window.__rotou.recs[1]")
+    check(S, "現在地で記録", abs(r2["lat"] - 35.499) < 1e-4 and abs(r2["lon"] - 133.053) < 1e-4 and r2["acc"] == 8, f"{r2['lat']},{r2['lon']} ±{r2['acc']}")
+    pg.fill("#r_lith", "凝灰岩"); pg.fill("#r_sd", "N10W 20NE"); time.sleep(0.8)
+    pg.click("#btnRecBack")
+    # 案内（GPS）
+    pg.click("#tabs button[data-tab=find]")
+    pg.click("#candList li[data-id] >> nth=0"); time.sleep(1)
+    pg.click("#candDetail button[data-act='nav']"); time.sleep(2)
+    nav = pg.inner_text("#navText") if pg.is_visible("#navbar") else ""
+    check(S, "候補まで案内", "まで" in nav, nav)
+    pg.screenshot(path=os.path.join(OUT, "pc_06_nav.png"))
+
+    # 再読み込みしても残る
+    pg.reload(); ready(pg); time.sleep(1)
+    st = pg.evaluate("[window.__rotou.plan.cands.length, window.__rotou.recs.length, !!window.__rotou.map.getLayer('heat')]")
+    check(S, "読み込み直しても候補・記録・色の地図が残る", st[0] == len(p2["cands"]) and st[1] == 2 and st[2], str(st))
+
+    # 書き出し
+    pg.click("#tabs button[data-tab=rec]")
+    kmz = dl(pg, "#btnExpKMZ", "out.kmz")
+    z = zipfile.ZipFile(kmz)
+    names = z.namelist()
+    kml = ET.fromstring(z.read("doc.kml"))
+    ns = {"k": "http://www.opengis.net/kml/2.2"}
+    pms = kml.findall(".//k:Placemark", ns)
+    img_ref = [n for n in names if n.startswith("files/")]
+    desc = "".join(d.text or "" for d in kml.findall(".//k:description", ns))
+    check(S, "KMZ（Google Earth）", names[0] == "doc.kml" and len(img_ref) == 1 and len(pms) == st[0] + 2 and img_ref[0] in desc, f"{len(pms)} 地点・写真 {img_ref}")
+    gj = json.load(open(dl(pg, "#btnExpRecGJ", "rec.geojson"), encoding="utf-8"))
+    check(S, "記録の GeoJSON", gj["type"] == "FeatureCollection" and len(gj["features"]) == 2 and gj["features"][0]["properties"]["strike_dip"] == "N30E40SE")
+    gm = json.load(open(dl(pg, "#btnExpGeomap", "geomap.json"), encoding="utf-8"))
+    check(S, "地質図メーカー用", gm["v"] == 1 and len(gm["points"]) == 2 and gm["points"][0]["sd"] == "N30E40SE" and set(gm["points"][0]) == {"no", "lat", "lon", "sd", "lith", "memo", "mode"})
+    csv = open(dl(pg, "#btnExpCSV", "rec.csv"), encoding="utf-8-sig").read().splitlines()
+    check(S, "CSV", len(csv) >= 3 and csv[0].startswith("番号,結果,緯度"), csv[0])
+    bk = dl(pg, "#btnBackup", "backup.json")
+    pg.click("#tabs button[data-tab=find]")
+    ck = ET.parse(dl(pg, "#btnExpCandKML", "cand.kml")).getroot()
+    check(S, "候補の KML", len(ck.findall(".//k:Placemark", ns)) == st[0])
+    cg = json.load(open(dl(pg, "#btnExpCandGJ", "cand.geojson"), encoding="utf-8"))
+    check(S, "候補の GeoJSON", len(cg["features"]) == st[0] and "reasons" in cg["features"][0]["properties"])
+
+    # QR
+    pg.click("#btnQR"); pg.wait_for_selector("#dlg[open] #qrBox svg", timeout=10000)
+    check(S, "QR コード", pg.locator("#qrBox svg").count() == 1)
+    pg.screenshot(path=os.path.join(OUT, "pc_07_qr.png"))
+    dlg_click(pg, "閉じる")
+    url = pg.evaluate("(async () => { const P = window.__rotou.plan; return location.origin + location.pathname + '#p=' + await window.__rotou.packPlan(P, P.cands.filter(c => c.status !== 'miss')); })()")
+    check(S, "QR の中身の長さ", len(url) < 3000, f"{len(url)} 文字")
+    errs = errors_of(logs)
+    check(S, "エラーなし", not errs, " / ".join(errs[:3]))
+    ctx.close()
+
+    # まるごと読み込み（別の端末のつもり）
+    ctx2 = br.new_context(viewport={"width": 1400, "height": 900}, accept_downloads=True)
+    p2g = ctx2.new_page()
+    p2g.goto(base); ready(p2g)
+    p2g.click("#tabs button[data-tab=rec]")
+    p2g.set_input_files("#inBackup", bk)
+    p2g.wait_for_function("window.__rotou.recs.length === 2", timeout=20000)
+    try: dlg_click(p2g, "置きかえる")
+    except Exception: pass
+    time.sleep(1.5)
+    s2 = p2g.evaluate("[window.__rotou.recs.length, window.__rotou.recs[0].photos.length, window.__rotou.plan ? window.__rotou.plan.cands.length : 0]")
+    p2g.click("#recList li[data-id] >> nth=1"); time.sleep(1)
+    s3 = p2g.evaluate("document.querySelector('#r_photos img') ? document.querySelector('#r_photos img').naturalWidth : 0")
+    check("別の端末", "まるごと読み込み（記録・写真・候補）", s2[0] == 2 and s2[1] == 1 and s2[2] == st[0] and s3 == 1600, f"{s2}・写真の幅 {s3}")
+    ctx2.close()
+    run_pc.qr_url = url
+
+
+# ------------------------------------------------------------------ スマホ
+def run_phone(br, base):
+    S = "スマホ"
+    ctx = br.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, is_mobile=True, has_touch=True,
+                         geolocation={"latitude": 35.4985, "longitude": 133.0470, "accuracy": 12}, permissions=["geolocation"])
+    pg = ctx.new_page()
+    logs = []
+    pg.on("pageerror", lambda e: logs.append(f"PAGEERROR: {e}"))
+    url = run_pc.qr_url.replace("index.html", "index.html")
+    pg.goto(url); ready(pg); time.sleep(2)
+    st = pg.evaluate("[window.__rotou.plan ? window.__rotou.plan.cands.length : 0, window.__rotou.plan ? window.__rotou.plan.cands.filter(c => c.status === 'star').length : 0, location.hash]")
+    check(S, "QR のリンクで候補を受け取る", st[0] >= 10 and st[1] == 1 and st[2] == "", str(st))
+    pg.screenshot(path=os.path.join(OUT, "phone_01_received.png"))
+    pg.click("#btnRecalc")
+    pg.wait_for_function("window.__rotou.plan && window.__rotou.plan.ctx", timeout=240000); time.sleep(2)
+    st2 = pg.evaluate("[!!window.__rotou.map.getLayer('heat'), window.__rotou.plan.cands.filter(c => c.status === 'star').length]")
+    check(S, "スマホで計算し直す（★は残る）", st2[0] and st2[1] == 1, str(st2))
+    pg.screenshot(path=os.path.join(OUT, "phone_02_heat.png"))
+    pg.click("#grip"); time.sleep(0.5)
+    check(S, "パネルを広げる", pg.get_attribute("#panel", "data-sheet") == "full")
+    pg.click("#candList li[data-id] >> nth=0"); time.sleep(1.5)
+    pg.screenshot(path=os.path.join(OUT, "phone_03_detail.png"))
+    pg.click("#candDetail button[data-act='nav']"); time.sleep(1.5)
+    pg.click("#grip"); time.sleep(0.6)
+    check(S, "案内の表示", pg.is_visible("#navbar"), pg.inner_text("#navText") if pg.is_visible("#navbar") else "")
+    pg.screenshot(path=os.path.join(OUT, "phone_04_nav.png"))
+    pg.click("#tabs button[data-tab=rec]"); time.sleep(0.4)
+    pg.click("#btnRecHere")
+    pg.wait_for_function("window.__rotou.recs.length === 1", timeout=30000); time.sleep(0.8)
+    pg.screenshot(path=os.path.join(OUT, "phone_05_record.png"))
+    check(S, "現在地で記録", pg.is_visible("#recEdit"))
+    check(S, "エラーなし", not logs, " / ".join(logs[:3]))
+    # 横はみ出しがない
+    sw = pg.evaluate("[document.documentElement.scrollWidth, innerWidth]")
+    check(S, "横にはみ出さない", sw[0] <= sw[1], str(sw))
+    ctx.close()
+
+
+# ------------------------------------------------------------------ 圏外
+def run_offline(br, base):
+    S = "圏外"
+    ctx = br.new_context(viewport={"width": 1200, "height": 800})
+    pg = ctx.new_page()
+    pg.goto(f"{base}?at={HAKU[0]},{HAKU[1]},16"); ready(pg)
+    pg.evaluate("navigator.serviceWorker.ready.then(() => true)")
+    time.sleep(1)
+    if not pg.evaluate("!!navigator.serviceWorker.controller"):
+        pg.reload(); ready(pg)
+    check(S, "Service Worker が動く", pg.evaluate("!!navigator.serviceWorker.controller"))
+    pg.click("#tabs button[data-tab=layers]")
+    pg.click("#btnOffSave")
+    pg.wait_for_selector("#dlg[open]"); body = pg.inner_text("#dlgBody")
+    dlg_click(pg, "保存する")
+    pg.wait_for_function("document.querySelector('#offInfo').textContent.includes('保存しました')", timeout=180000)
+    check(S, "この範囲を保存", True, body.strip()[:40] + " → " + pg.inner_text("#offInfo")[:60])
+    ctx.set_offline(True)
+    pg.reload(); ready(pg); time.sleep(4)
+    loaded = pg.evaluate("window.__rotou.map.areTilesLoaded()")
+    pg.screenshot(path=os.path.join(OUT, "offline_01.png"))
+    # 地図の真ん中あたりが白（何も描けていない）でないか
+    im = Image.open(os.path.join(OUT, "offline_01.png")).convert("L")
+    w, h = im.size
+    crop = im.crop((int(w * 0.5), int(h * 0.3), int(w * 0.9), int(h * 0.7)))
+    var = sum((v - sum(crop.getdata()) / (crop.width * crop.height)) ** 2 for v in list(crop.getdata())[::50]) / len(list(crop.getdata())[::50])
+    check(S, "電波なしで開いて地図が出る", var > 50, f"tilesLoaded={loaded}・画素のばらつき {var:.0f}")
+    ctx.close()
+
+
+# ------------------------------------------------------------------ 地質図メーカーで開く
+def run_geomap(br):
+    S = "地質図メーカー"
+    if not os.path.exists(GEOMAP):
+        check(S, "地質図メーカーが見つからない", False, GEOMAP); return
+    ctx = br.new_context(viewport={"width": 1300, "height": 850})
+    pg = ctx.new_page()
+    import pathlib
+    pg.goto(pathlib.Path(GEOMAP).as_uri()); time.sleep(2)
+    pg.set_input_files("#fileIn", os.path.join(OUT, "geomap.json")); time.sleep(2)
+    n = pg.evaluate("state.points.length")
+    sd = pg.evaluate("state.points.map(p => p.sd)")
+    check(S, "書き出した記録を読み込める", n == 2 and "N30E40SE" in sd, str(sd))
+    pg.screenshot(path=os.path.join(OUT, "geomap_01.png"))
+    ctx.close()
+
+
+if __name__ == "__main__":
+    main()

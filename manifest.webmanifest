@@ -1,0 +1,15 @@
+{
+  "name": "露頭さがし",
+  "short_name": "露頭さがし",
+  "description": "地形と地図から露頭のありそうな場所をさがし、現地で記録する",
+  "lang": "ja",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#1f5c45",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

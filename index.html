@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#1f5c45">
+<title>露頭さがし</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/maplibre-gl/4.7.1/maplibre-gl.css">
+<style>
+:root{
+  --bg:#ffffff; --bg2:#f4f6f5; --fg:#1b2420; --muted:#5a6660; --line:#d6ddd9;
+  --accent:#1f5c45; --accent2:#e5f1eb; --accent-fg:#ffffff;
+  --hi:#d62839; --mid:#f07f1b; --lo:#e2b80f; --star:#7c3aed; --hit:#178a48; --miss:#8a8f8c; --covered:#9a6b3f;
+  --rec:#1d5fd1; --warn:#a1530a;
+  --panel-w:390px; --sheet-px:0px;
+  --r:10px;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);
+  font-family:system-ui,-apple-system,"Hiragino Sans","Noto Sans JP","Yu Gothic UI","Meiryo",sans-serif;font-size:15px;line-height:1.55}
+button,input,select,textarea{font:inherit;color:inherit}
+#app{position:fixed;inset:0;display:flex}
+#mapwrap{position:relative;flex:1;min-width:0}
+#map{position:absolute;inset:0}
+#panel{width:var(--panel-w);flex:none;height:100%;display:flex;flex-direction:column;background:var(--bg);border-right:1px solid var(--line);z-index:5}
+#grip{display:none}
+#brand{display:flex;align-items:center;gap:8px;padding:10px 14px 0}
+#brand img{width:26px;height:26px;border-radius:6px}
+#brand b{font-size:17px;letter-spacing:.04em}
+#brand small{color:var(--muted);margin-left:auto}
+#tabs{display:flex;gap:2px;padding:8px 10px 0;border-bottom:1px solid var(--line)}
+#tabs button{flex:1;border:0;background:none;padding:8px 4px 9px;border-bottom:3px solid transparent;color:var(--muted);cursor:pointer;font-weight:600}
+#tabs button[aria-selected=true]{color:var(--accent);border-bottom-color:var(--accent)}
+#tabs .badge{display:inline-block;min-width:18px;padding:0 5px;border-radius:9px;background:var(--accent2);color:var(--accent);font-size:12px;margin-left:3px}
+.tab{flex:1;overflow:auto;padding:12px 14px 28px;-webkit-overflow-scrolling:touch}
+.tab[hidden]{display:none}
+h3{font-size:15px;margin:18px 0 6px}
+h3:first-child{margin-top:4px}
+p{margin:6px 0}
+.lead{color:var(--muted);font-size:14px}
+.small{font-size:13px;color:var(--muted)}
+.btn,button.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--line);background:var(--bg);border-radius:8px;padding:7px 11px;cursor:pointer;text-decoration:none;color:var(--fg);font-size:14px;min-height:38px}
+.btn:hover{background:var(--bg2)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-fg);font-weight:700}
+.btn.primary:hover{filter:brightness(1.08)}
+.btn.big{width:100%;padding:12px;font-size:16px;min-height:48px}
+.btn:disabled{opacity:.5;cursor:default}
+.btn.danger{color:#b42318;border-color:#f0c7c2}
+.row{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+.row>.btn{flex:1 1 auto}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+#prog{margin:10px 0}
+#prog .bar{height:6px;background:var(--bg2);border-radius:3px;overflow:hidden}
+#prog .bar i{display:block;height:100%;width:0;background:var(--accent);transition:width .2s}
+#prog span{font-size:13px;color:var(--muted)}
+details{border:1px solid var(--line);border-radius:var(--r);padding:6px 10px;margin:10px 0;background:var(--bg)}
+summary{cursor:pointer;font-weight:600;padding:4px 0}
+.sl{display:grid;grid-template-columns:7.5em 1fr 2.6em;align-items:center;gap:6px;margin:4px 0;font-size:14px}
+.sl input{width:100%}
+.sl output{text-align:right;font-variant-numeric:tabular-nums;color:var(--muted)}
+#sum{margin:10px 0 4px;font-size:14px}
+.chips{display:flex;flex-wrap:wrap;gap:5px;margin:6px 0}
+.chip{border:1px solid var(--line);border-radius:999px;padding:3px 10px;background:var(--bg);cursor:pointer;font-size:13px}
+.chip[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#fff}
+ol.list{list-style:none;margin:4px 0;padding:0}
+ol.list li{display:flex;gap:10px;align-items:flex-start;padding:9px 6px;border-bottom:1px solid var(--line);cursor:pointer;border-radius:6px}
+ol.list li:hover{background:var(--bg2)}
+ol.list li.sel{background:var(--accent2)}
+.num{flex:none;width:28px;height:28px;border-radius:50%;display:grid;place-items:center;color:#fff;font-weight:700;font-size:13px;border:2px solid #fff;box-shadow:0 0 0 1px rgba(0,0,0,.25)}
+.b-hi{background:var(--hi)} .b-mid{background:var(--mid)} .b-lo{background:var(--lo);color:#3b3000}
+.st-star{box-shadow:0 0 0 3px var(--star)} .st-hit{background:var(--hit)!important;color:#fff!important} .st-miss{background:var(--miss)!important;color:#fff!important} .st-covered{background:var(--covered)!important;color:#fff!important}
+.li-main{flex:1;min-width:0}
+.li-main b{font-size:14px}
+.li-main small{display:block;color:var(--muted);font-size:13px;line-height:1.45}
+.tag{display:inline-block;font-size:12px;padding:0 6px;border-radius:4px;background:var(--bg2);color:var(--muted);margin-right:3px}
+.tag.star{background:#efe7ff;color:var(--star)} .tag.hit{background:#e1f5e9;color:var(--hit)} .tag.miss{background:#eee;color:#555} .tag.covered{background:#f5ebe0;color:var(--covered)}
+.card{border:1px solid var(--line);border-radius:var(--r);padding:12px;margin:8px 0}
+.back{border:0;background:none;color:var(--accent);cursor:pointer;padding:4px 0;font-weight:600}
+.reasons{margin:6px 0 4px;padding-left:1.2em}
+.reasons li{margin:3px 0}
+.facts{display:grid;grid-template-columns:auto 1fr;gap:2px 12px;font-size:14px;margin:8px 0}
+.facts dt{color:var(--muted)} .facts dd{margin:0}
+.seg{display:flex;flex-wrap:wrap;gap:5px}
+.seg button{border:1px solid var(--line);background:var(--bg);border-radius:8px;padding:6px 10px;cursor:pointer;font-size:14px}
+.seg button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#fff}
+.field{margin:10px 0}
+.field label{display:block;font-size:13px;color:var(--muted);margin-bottom:3px}
+.field input[type=text],.field textarea,.field input[type=search]{width:100%;border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:var(--bg)}
+.field textarea{min-height:76px;resize:vertical}
+.photos{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.photos figure{margin:0;position:relative}
+.photos img{width:86px;height:86px;object-fit:cover;border-radius:6px;display:block;border:1px solid var(--line)}
+.photos button{position:absolute;top:2px;right:2px;border:0;border-radius:50%;width:24px;height:24px;background:rgba(0,0,0,.6);color:#fff;cursor:pointer;line-height:1}
+.thumb{width:48px;height:48px;object-fit:cover;border-radius:6px;flex:none;border:1px solid var(--line)}
+.rmark{flex:none;width:28px;height:28px;border-radius:7px;display:grid;place-items:center;background:var(--rec);color:#fff;font-weight:700;font-size:12px}
+.warnbox{border-left:4px solid var(--warn);background:#fff7ed;padding:8px 10px;border-radius:6px;font-size:13px;margin:10px 0}
+.radio{display:flex;align-items:center;gap:8px;padding:5px 0;cursor:pointer}
+.legend{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted)}
+.legend i{display:inline-block;width:110px;height:10px;border-radius:3px;background:linear-gradient(90deg,rgba(255,225,0,.45),#ff8200,#e60000,#b40078)}
+/* 地図の上の部品 */
+#top{position:absolute;top:10px;left:10px;right:60px;z-index:3;max-width:420px}
+#search{display:flex;background:var(--bg);border-radius:10px;box-shadow:0 1px 6px rgba(0,0,0,.25)}
+#search input{flex:1;border:0;padding:10px 12px;border-radius:10px;min-width:0;background:transparent}
+#search button{border:0;background:none;padding:0 12px;cursor:pointer;color:var(--accent);font-weight:700}
+#results{background:var(--bg);margin-top:4px;border-radius:10px;box-shadow:0 1px 6px rgba(0,0,0,.25);max-height:50vh;overflow:auto}
+#results div{padding:9px 12px;border-bottom:1px solid var(--line);cursor:pointer;font-size:14px}
+#results div:hover{background:var(--bg2)}
+#fabs{position:absolute;right:10px;bottom:calc(var(--sheet-px) + 34px);display:flex;flex-direction:column;gap:8px;z-index:3}
+.fab{width:46px;height:46px;border-radius:50%;border:0;background:var(--bg);box-shadow:0 1px 6px rgba(0,0,0,.3);cursor:pointer;font-weight:800;font-size:14px;color:var(--fg);display:grid;place-items:center}
+.fab[aria-pressed=true]{background:var(--accent);color:#fff}
+.fab svg{width:22px;height:22px}
+#navbar{position:absolute;left:50%;transform:translateX(-50%);top:62px;z-index:3;background:rgba(20,32,27,.9);color:#fff;border-radius:999px;padding:6px 14px 6px 8px;display:flex;align-items:center;gap:8px;font-size:14px;box-shadow:0 1px 6px rgba(0,0,0,.3);white-space:nowrap}
+#navbar[hidden]{display:none}
+#navbar .arrow{width:26px;height:26px;display:grid;place-items:center;transition:transform .3s}
+#navbar button{border:0;background:none;color:#cfe;cursor:pointer;font-size:16px;padding:0 0 0 4px}
+#toast{position:fixed;left:50%;bottom:calc(var(--sheet-px) + 24px);transform:translateX(-50%);background:rgba(20,32,27,.95);color:#fff;padding:9px 16px;border-radius:10px;font-size:14px;z-index:50;max-width:min(92vw,520px);opacity:0;pointer-events:none;transition:opacity .2s}
+#toast.on{opacity:1}
+/* 地図の印 */
+.mk{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;color:#fff;font-weight:800;font-size:13px;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.45);cursor:pointer;font-family:system-ui,sans-serif}
+.mk.sel{transform:scale(1.25);outline:3px solid #111;outline-offset:1px}
+.mk-rec{width:24px;height:24px;border-radius:6px;background:var(--rec);color:#fff;display:grid;place-items:center;font-size:11px;font-weight:800;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.45);cursor:pointer}
+.mk-rec.none{background:#6b7280}.mk-rec.covered{background:var(--covered)}
+.mk-rec.sel{outline:3px solid #111;outline-offset:1px}
+.maplibregl-popup-content{font-size:13px;line-height:1.5;padding:10px 12px;max-width:280px}
+dialog{border:0;border-radius:14px;padding:18px;max-width:min(94vw,460px);box-shadow:0 10px 40px rgba(0,0,0,.35)}
+dialog::backdrop{background:rgba(0,0,0,.35)}
+#qrBox svg{width:100%;height:auto;max-width:340px;display:block;margin:6px auto;background:#fff}
+.mono{font-family:ui-monospace,Consolas,monospace;font-size:12px;word-break:break-all;color:var(--muted)}
+/* スマホ：下から引き出すパネル */
+@media (max-width:760px){
+  #panel{position:absolute;left:0;right:0;bottom:0;width:auto;height:var(--sheet-h,46dvh);border-right:0;border-radius:16px 16px 0 0;box-shadow:0 -2px 14px rgba(0,0,0,.25);transition:height .2s ease}
+  #panel[data-sheet=min]{--sheet-h:108px}
+  #panel[data-sheet=half]{--sheet-h:46dvh}
+  #panel[data-sheet=full]{--sheet-h:88dvh}
+  #grip{display:block;width:100%;border:0;background:none;padding:7px 0 0;cursor:pointer}
+  #grip i{display:block;width:44px;height:5px;border-radius:3px;background:#c8d0cc;margin:0 auto}
+  #brand{display:none}
+  #tabs{padding-top:2px}
+  #top{right:62px}
+  .tab{padding-bottom:40px}
+  #panel[data-sheet=full] ~ #mapwrap #fabs{display:none}
+}
+@media (max-width:760px) and (orientation:landscape){
+  #panel[data-sheet=half]{--sheet-h:60dvh}
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <aside id="panel" data-sheet="half">
+    <button id="grip" aria-label="パネルの大きさを変える"><i></i></button>
+    <div id="brand"><img src="icon-192.png" alt=""><b>露頭さがし</b><small id="ver"></small></div>
+    <nav id="tabs" role="tablist">
+      <button role="tab" data-tab="find" aria-selected="true">さがす<span class="badge" id="bdCand" hidden></span></button>
+      <button role="tab" data-tab="rec" aria-selected="false">記録<span class="badge" id="bdRec" hidden></span></button>
+      <button role="tab" data-tab="layers" aria-selected="false">地図</button>
+      <button role="tab" data-tab="help" aria-selected="false">使い方</button>
+    </nav>
+
+    <!-- さがす -->
+    <section class="tab" id="tab-find">
+      <div id="findMain">
+        <p class="lead">調べたい場所を地図に表示して、ボタンを押してください。画面に見えている範囲（最大 約 8 km 四方）から、露頭がありそうな場所を点数の高い順に並べます。</p>
+        <button id="btnSearch" class="btn primary big">この画面の範囲で露頭をさがす</button>
+        <div id="prog" hidden><div class="bar"><i></i></div><span></span></div>
+        <details id="opts">
+          <summary>手がかりの重み・細かい設定</summary>
+          <p class="small">0 にした手がかりは使いません。変えたら「計算し直す」を押してください。</p>
+          <div class="sl"><span>崖の記号</span><input type="range" id="w_cliff" min="0" max="1" step="0.05"><output></output></div>
+          <div class="sl"><span>道路の切土</span><input type="range" id="w_road" min="0" max="1" step="0.05"><output></output></div>
+          <div class="sl"><span>沢沿い</span><input type="range" id="w_stream" min="0" max="1" step="0.05"><output></output></div>
+          <div class="sl"><span>海食崖</span><input type="range" id="w_sea" min="0" max="1" step="0.05"><output></output></div>
+          <div class="sl"><span>山地の急斜面</span><input type="range" id="w_steep" min="0" max="1" step="0.05"><output></output></div>
+          <hr style="border:0;border-top:1px solid var(--line)">
+          <div class="sl"><span>候補にする点数</span><input type="range" id="o_thr" min="0.3" max="0.9" step="0.05"><output></output></div>
+          <div class="sl"><span>候補の数</span><input type="range" id="o_maxN" min="10" max="80" step="5"><output></output></div>
+          <div class="sl"><span>候補の間隔 (m)</span><input type="range" id="o_minSep" min="40" max="300" step="10"><output></output></div>
+          <div class="row"><button class="btn" id="btnRescore">この設定で計算し直す</button><button class="btn" id="btnResetW">はじめの値に戻す</button></div>
+        </details>
+        <div id="sum"></div>
+        <div class="chips" id="candFilter" hidden>
+          <button class="chip" data-f="all" aria-pressed="true">すべて</button>
+          <button class="chip" data-f="star" aria-pressed="false">★行きたい</button>
+          <button class="chip" data-f="new" aria-pressed="false">未確認</button>
+          <button class="chip" data-f="done" aria-pressed="false">見に行った</button>
+        </div>
+        <ol class="list" id="candList"></ol>
+        <div id="planTools" hidden>
+          <h3>スマホへ送る</h3>
+          <div class="row">
+            <button class="btn" id="btnQR">QR コードで送る</button>
+            <button class="btn" id="btnPlanSave">候補をファイルに保存</button>
+            <label class="btn">候補のファイルを開く<input type="file" id="inPlan" accept=".json,application/json" hidden></label>
+          </div>
+          <div class="row">
+            <button class="btn" id="btnExpCandKML">Google Earth 用（KML）</button>
+            <button class="btn" id="btnExpCandGJ">QGIS 用（GeoJSON）</button>
+          </div>
+          <div class="row"><button class="btn danger" id="btnPlanClear">候補を消す</button></div>
+        </div>
+      </div>
+      <div id="candDetail" hidden></div>
+    </section>
+
+    <!-- 記録 -->
+    <section class="tab" id="tab-rec" hidden>
+      <div id="recMain">
+        <div class="grid2">
+          <button class="btn primary" id="btnRecHere">現在地で記録</button>
+          <button class="btn" id="btnRecCenter">地図の中心で記録</button>
+        </div>
+        <p class="small">記録は入力するたびにこの端末の中へ自動で保存されます。</p>
+        <ol class="list" id="recList"></ol>
+        <h3>書き出す</h3>
+        <div class="row">
+          <button class="btn" id="btnExpKMZ">Google Earth 用（写真つき KMZ）</button>
+          <button class="btn" id="btnExpRecGJ">QGIS 用（GeoJSON）</button>
+        </div>
+        <div class="row">
+          <button class="btn" id="btnExpGeomap">地質図メーカー用</button>
+          <button class="btn" id="btnExpCSV">表（CSV）</button>
+        </div>
+        <h3>まるごと保存・読み込み</h3>
+        <p class="small">記録と写真と候補をひとつのファイルにします。スマホ ⇄ PC の受け渡しや、控えに使えます。</p>
+        <div class="row">
+          <button class="btn" id="btnBackup">まるごと保存</button>
+          <label class="btn">まるごと読み込み<input type="file" id="inBackup" accept=".json,application/json" hidden></label>
+        </div>
+      </div>
+      <div id="recEdit" hidden>
+        <button class="back" id="btnRecBack">‹ 記録の一覧へ</button>
+        <div class="field"><label for="r_no">番号</label><input type="text" id="r_no" autocomplete="off"></div>
+        <div class="field"><label>見た結果</label>
+          <div class="seg" id="r_status">
+            <button data-v="outcrop">露頭あり</button>
+            <button data-v="covered">覆われていた</button>
+            <button data-v="none">露頭なし</button>
+          </div>
+        </div>
+        <div class="field"><label for="r_lith">岩相</label><input type="text" id="r_lith" list="lithList" autocomplete="off" placeholder="例：砂岩、泥岩の互層"></div>
+        <datalist id="lithList">
+          <option>砂岩</option><option>泥岩</option><option>砂岩泥岩互層</option><option>礫岩</option><option>凝灰岩</option><option>火山礫凝灰岩</option>
+          <option>安山岩</option><option>玄武岩</option><option>流紋岩</option><option>デイサイト</option><option>花崗岩</option><option>閃緑岩</option>
+          <option>斑れい岩</option><option>チャート</option><option>石灰岩</option><option>泥質片岩</option><option>緑色片岩</option><option>蛇紋岩</option>
+          <option>段丘堆積物</option><option>崖錐堆積物</option>
+        </datalist>
+        <div class="field"><label for="r_sd">走向・傾斜</label><input type="text" id="r_sd" autocomplete="off" placeholder="例：N30E40SE"></div>
+        <div class="field"><label>写真</label>
+          <div class="row">
+            <label class="btn">撮る<input type="file" id="r_cam" accept="image/*" capture="environment" hidden></label>
+            <label class="btn">選ぶ<input type="file" id="r_pick" accept="image/*" multiple hidden></label>
+          </div>
+          <div class="photos" id="r_photos"></div>
+        </div>
+        <div class="field"><label for="r_memo">メモ</label><textarea id="r_memo" placeholder="層理・節理・化石・風化の程度など"></textarea></div>
+        <div class="field"><label>位置</label>
+          <div id="r_pos" class="small"></div>
+          <div class="row">
+            <button class="btn" id="btnRecMove">地図で位置を直す</button>
+            <button class="btn" id="btnRecGPS">現在地に置き直す</button>
+          </div>
+        </div>
+        <div class="row"><button class="btn danger" id="btnRecDel">この記録を消す</button></div>
+      </div>
+    </section>
+
+    <!-- 地図 -->
+    <section class="tab" id="tab-layers" hidden>
+      <h3>背景の地図</h3>
+      <div id="baseList"></div>
+      <h3>重ねる</h3>
+      <label class="radio"><input type="checkbox" id="ovHeat"> 露頭らしさ（さがした範囲）</label>
+      <div class="legend" style="margin-left:26px"><span>低い</span><i></i><span>高い</span></div>
+      <label class="radio"><input type="checkbox" id="ovRrim"> 赤色立体地図ふう（さがした範囲）</label>
+      <label class="radio"><input type="checkbox" id="ovGeo"> 地質図（産総研 シームレス地質図）</label>
+      <div class="sl" style="margin-left:26px"><span>濃さ</span><input type="range" id="geoOp" min="0.1" max="1" step="0.05"><output></output></div>
+      <p class="small" style="margin-left:26px">地質図を重ねているときに地図をタップすると、その場所の地層の説明が出ます。</p>
+      <h3>立体表示</h3>
+      <label class="radio"><input type="checkbox" id="ov3d"> 地形を立体にする（2 本指で傾ける・回す）</label>
+      <div class="sl" style="margin-left:26px"><span>高さの強調</span><input type="range" id="exag" min="1" max="3" step="0.1"><output></output></div>
+      <h3>圏外で使うための保存</h3>
+      <div id="offBox">
+        <p class="small">山の中で電波が届かないときのために、いま見ている範囲の地図を端末に保存します。</p>
+        <label class="radio"><input type="checkbox" id="offBase" checked> いまの背景の地図</label>
+        <label class="radio"><input type="checkbox" id="offPhoto"> 写真</label>
+        <label class="radio"><input type="checkbox" id="offDem" checked> 立体表示用の標高</label>
+        <div class="row"><button class="btn" id="btnOffSave">この画面の範囲を保存</button><button class="btn" id="btnOffClear">保存した地図を消す</button></div>
+        <div id="offInfo" class="small"></div>
+      </div>
+    </section>
+
+    <!-- 使い方 -->
+    <section class="tab" id="tab-help" hidden>
+      <h3>流れ</h3>
+      <ol style="padding-left:1.3em;margin:4px 0">
+        <li>PC で調べたい場所を表示し、「さがす」タブのボタンを押す</li>
+        <li>候補を順に見て、Google Earth やストリートビューで本当に岩が見えるか確かめる。行きたい候補には「★行きたい」をつける</li>
+        <li>「QR コードで送る」をスマホで読み取ると、スマホの露頭さがしに候補が入る</li>
+        <li>出かける前に「地図」タブで圏外用の地図を保存する</li>
+        <li>現地では候補をタップすると、距離と方角が画面の上に出る。着いたら「ここで記録する」</li>
+        <li>記録は Google Earth（KMZ）、QGIS（GeoJSON）、地質図メーカーへ書き出せる</li>
+      </ol>
+      <h3>点数のつけ方</h3>
+      <p>5 m メッシュの標高（ないところは 10 m）と地理院の地図データから、次の 6 つの手がかりを 1 マスずつ 0〜1 で出します。</p>
+      <ul style="padding-left:1.3em;margin:4px 0">
+        <li><b>崖の記号</b>　地形図の「岩がけ」から 8 m 以内（「土がけ」は 0.6 倍）</li>
+        <li><b>道路の切土</b>　道路から 25 m 以内で、道より 1.5〜5 m 以上高く、傾斜 30〜45° 以上の斜面（道より低い斜面は盛土なので入れない）</li>
+        <li><b>沢沿い</b>　集水面積 2 ha 以上の沢（標高から計算）または地形図の川から 10〜25 m 以内の、傾斜 25〜40° 以上の斜面。沢が大きいほど高い</li>
+        <li><b>海食崖</b>　海から 40〜100 m 以内の、傾斜 25〜40° 以上の斜面</li>
+        <li><b>山地の急斜面</b>　傾斜 35〜55° 以上。まわり約 200 m の起伏が 15〜40 m より小さい平地や台地では弱める</li>
+      </ul>
+      <p>それぞれに重みをかけ、「どれか 1 つでも強ければ高く、重なればさらに高く」なるように合わせます（1 −（1 − 重み×手がかり）の積）。候補は点数の高い所から、ほかの候補と決めた間隔以上はなれた所を選び、点数と高い所の広さで並べます。</p>
+      <h3>わからないこと</h3>
+      <ul style="padding-left:1.3em;margin:4px 0">
+        <li>木や草、コンクリートの吹付け・法枠で覆われているかは分かりません。写真・ストリートビューで確かめてください</li>
+        <li>5 m メッシュより小さい崖（高さ数 m の切土や河床の岩）は見落とすことがあります</li>
+        <li>町の中の擁壁や、橋の下の谷の斜面が「切土」と出ることがあります</li>
+      </ul>
+      <div class="warnbox">崖の下、海岸、沢は、落石・増水・高波の危険があります。私有地や立入禁止の場所には入らず、できるだけ 2 人以上で行ってください。</div>
+      <h3>使っているデータ</h3>
+      <ul style="padding-left:1.3em;margin:4px 0" class="small">
+        <li>地理院タイル（標準地図・淡色地図・写真・陰影起伏図・傾斜量図・標高タイル）、地理院ベクトルタイル（道路・崖記号・川）、地名検索：国土地理院</li>
+        <li>20万分の1日本シームレス地質図 V2：産総研地質調査総合センター（CC BY 4.0）</li>
+        <li>地図の表示：MapLibre GL JS</li>
+      </ul>
+      <p class="small">記録・写真・候補は、この端末のブラウザの中だけに保存されます（どこにも送られません）。ブラウザのデータを消すと消えるので、ときどき「まるごと保存」で控えを作ってください。</p>
+    </section>
+  </aside>
+
+  <div id="mapwrap">
+    <div id="map"></div>
+    <div id="top">
+      <form id="search" autocomplete="off"><input type="search" id="q" placeholder="地名・山の名前・緯度,経度" aria-label="地名で探す"><button type="submit">探す</button></form>
+      <div id="results" hidden></div>
+    </div>
+    <div id="navbar" hidden><span class="arrow" id="navArrow"><svg viewBox="0 0 24 24" width="22" height="22"><path d="M12 2 L19 20 L12 16 L5 20 Z" fill="#7ee0b0"/></svg></span><span id="navText"></span><button id="navClose" aria-label="案内を止める">✕</button></div>
+    <div id="fabs">
+      <button class="fab" id="fabGPS" aria-pressed="false" title="現在地"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/><circle cx="12" cy="12" r="8"/></svg></button>
+      <button class="fab" id="fab3D" aria-pressed="false" title="立体表示">3D</button>
+    </div>
+  </div>
+</div>
+<div id="toast" role="status"></div>
+<dialog id="dlg"><div id="dlgBody"></div><div class="row" style="justify-content:flex-end;margin-top:12px" id="dlgBtns"></div></dialog>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/maplibre-gl/4.7.1/maplibre-gl.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
+<script src="analysis.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
