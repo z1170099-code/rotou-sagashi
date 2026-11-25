@@ -5,7 +5,7 @@
  */
 'use strict';
 
-const VERSION = '1.0';
+const VERSION = '1.1';
 const PUBLIC_URL = 'https://z1170099-code.github.io/rotou-sagashi/';
 const GSI = 'https://cyberjapandata.gsi.go.jp/xyz';
 const GEO_TILES = 'https://gbank.gsj.jp/seamless/v2/api/1.2/tiles/{z}/{y}/{x}.png';
@@ -536,21 +536,21 @@ function readLayer(buf, start, end) {
     else r.skip(t);
   }
   if (!WANT_LAYERS.has(L.name)) return L;
-  const kCode = L.keys.indexOf('vt_code');
+  const kCode = L.keys.indexOf('vt_code'), kWid = L.keys.indexOf('vt_rnkwidth');
   for (const [a, b] of fpos) {
     const fr = new PB(buf, a, b);
-    let type = 0, code = null, geom = null;
+    let type = 0, code = null, wid = null, geom = null;
     while (fr.pos < fr.end) {
       const tag = fr.varint(), f = Math.floor(tag / 8), t = tag & 7;
       if (f === 2 && t === 2) {
         const l = fr.varint(), e = fr.pos + l;
-        while (fr.pos < e) { const k = fr.varint(), v = fr.varint(); if (k === kCode) code = L.vals[v]; }
+        while (fr.pos < e) { const k = fr.varint(), v = fr.varint(); if (k === kCode) code = L.vals[v]; else if (k === kWid) wid = L.vals[v]; }
       } else if (f === 3 && t === 0) type = fr.varint();
       else if (f === 4 && t === 2) { const l = fr.varint(); geom = [fr.pos, fr.pos + l]; fr.pos += l; }
       else fr.skip(t);
     }
     if (!geom) continue;
-    L.feats.push({ type, code, parts: readGeom(buf, geom[0], geom[1]) });
+    L.feats.push({ type, code, wid, parts: readGeom(buf, geom[0], geom[1]) });
   }
   return L;
 }
@@ -604,7 +604,7 @@ async function loadVectors(g, onProg) {
   const ty0 = Math.floor((gy0 * k) / 256), ty1 = Math.floor(((gy0 + H) * k - 1) / 256);
   const tiles = [];
   for (let ty = ty0; ty <= ty1; ty++) for (let tx = tx0; tx <= tx1; tx++) tiles.push({ x: tx, y: ty });
-  const cats = { road: [], rock: [], earth: [], water: [], sea: [] };
+  const cats = { road: [], path: [], rock: [], earth: [], water: [], sea: [] };
   let nFail = 0;
   await pool(tiles, 6, async (t) => {
     let L;
@@ -615,7 +615,7 @@ async function loadVectors(g, onProg) {
       const s = 256 / layer.extent;
       for (const f of layer.feats) {
         if (f.type !== type) continue;
-        const cat = pick(f.code);
+        const cat = pick(f.code, f);
         if (!cat) continue;
         for (const part of f.parts) {
           if (part.length < 4) continue;
@@ -628,7 +628,19 @@ async function loadVectors(g, onProg) {
         }
       }
     };
-    add(L.RdCL, () => 'road');
+    // 道路中心線 vt_code：十の位 0 車道・1 軽車道・2 徒歩道・3 階段、一の位 3 橋・4 トンネル
+    //  切土の手がかりは、地面を走る幅 3 m 以上の車道だけ
+    //   ・橋の下は谷底なので、まわりの谷壁が切土に見えてしまう
+    //   ・幅 3 m 未満の道（林道・農道）は大きく削らない。2026-11-25 に白鹿山の上位 24 件を
+    //     Google Earth で見たら、3 m 未満の道ぞいの候補はすべて木に覆われていた
+    //  「道から何 m」は、細い道・徒歩道も含める
+    add(L.RdCL, (c, f) => {
+      const kind = Math.floor((c % 100) / 10), part = c % 10;
+      if (part === 4) return null;
+      if (kind <= 1 && part !== 3 && f.wid !== '3m未満') return 'road';
+      if (kind <= 2) return 'path';
+      return null;
+    });
     add(L.TpgphLine, (c) => (c === 7509 ? 'rock' : c === 7501 || c === 7502 ? 'earth' : null));
     add(L.WL, () => 'water');
     add(L.RvrCL, () => 'water');
@@ -743,8 +755,8 @@ async function runSearch(opt = {}) {
     if (window.__rotouDebug) window.__rotouDbg = { g, elev: dem.elev.slice(), sea: m.sea.slice(), rock: m.rock.slice(), road: m.road.slice() };
     const loaded = await wcall({
       cmd: 'load', key: g.key, W: g.W, H: g.H, res: g.res, inner: g.inner, chanArea: CHAN_AREA,
-      elev: dem.elev, road: m.road, rock: m.rock, earth: m.earth, water: m.water,
-    }, [dem.elev.buffer, m.road.buffer, m.rock.buffer, m.earth.buffer, m.water.buffer]);
+      elev: dem.elev, road: m.road, path: m.path, rock: m.rock, earth: m.earth, water: m.water,
+    }, [dem.elev.buffer, m.road.buffer, m.path.buffer, m.rock.buffer, m.earth.buffer, m.water.buffer]);
     setProg(0.9, '点数をつけています');
     const sc = await wcall({ cmd: 'score', opt: UI.opt });
     const ibox = boxOfGrid(g);
@@ -798,6 +810,7 @@ function toCands(r, ctx) {
       score: r3(c.score), area: Math.round(c.area), cues: c.cues.map(r3),
       elev: r1(c.elev), slope: Math.round(c.slope), aspect: Number.isFinite(c.aspect) ? Math.round(c.aspect) : null,
       roadD: c.roadD != null ? Math.round(c.roadD) : null, road: c.rx >= 0 ? ll(c.rx, c.ry) : null,
+      accD: c.accD != null ? Math.round(c.accD) : null,
       hRoad: c.hRoad != null ? r1(c.hRoad) : null, chanA: c.chanA === -1 ? -1 : Math.round(c.chanA),
       seaD: c.seaD != null ? Math.round(c.seaD) : null, status: 'new', note: '',
     };
@@ -862,9 +875,15 @@ function topCues(c, min = 0.3) {
   return c.cues.map((v, i) => [v, i]).filter(([v]) => v >= min).sort((a, b) => b[0] - a[0]).map(([, i]) => CUE_LABEL[i]);
 }
 function shortReasons(c) { const t = topCues(c); return t.length ? t.join('・') : '弱い手がかりの重なり'; }
+// 徒歩道のほうが車道より近いときは「山道から」と出す
+const onPath = (c) => c.accD != null && (c.roadD == null || c.accD < c.roadD - 5);
+function roadText(c) {
+  if (onPath(c)) return `山道から ${fmtDist(c.accD)}（車道 ${c.roadD != null ? fmtDist(c.roadD) : 'なし'}）`;
+  return c.roadD != null ? `道から ${fmtDist(c.roadD)}` : '近くに道なし';
+}
 function accessText(c) {
   const a = [];
-  a.push(c.roadD != null ? `道から ${fmtDist(c.roadD)}` : '近くに道なし');
+  a.push(roadText(c));
   if (c.aspect != null) a.push(`${dir8(c.aspect)}向き ${c.slope}°`);
   a.push(`標高 ${Math.round(c.elev)} m`);
   return a.join('・');
@@ -979,7 +998,7 @@ function showCandDetail(c) {
       <dt>標高</dt><dd>${Math.round(c.elev)} m</dd>
       <dt>傾斜</dt><dd>${c.slope}°</dd>
       <dt>斜面の向き</dt><dd>${c.aspect != null ? `${dir8(c.aspect)}向き（${c.aspect}°）` : '—'}</dd>
-      <dt>道路から</dt><dd>${c.roadD != null ? fmtDist(c.roadD) : '近くに道路なし'}</dd>
+      <dt>道路から</dt><dd>${roadText(c).replace(/^道から /, '')}</dd>
       <dt>緯度・経度</dt><dd>${c.lat.toFixed(5)}, ${c.lon.toFixed(5)}</dd>
     </dl>
     <h3>見て確かめる</h3>
@@ -1364,7 +1383,7 @@ async function packPlan(plan, cands) {
     v: 1, m: plan.made, b: b ? [r5(b.w), r5(b.s), r5(b.e), r5(b.n)] : null, o: plan.opt,
     c: cands.map((x) => [r5(x.lat), r5(x.lon), Math.round(x.score * 100), x.cues.map((v) => Math.round(v * 9)).join(''), Math.round(x.elev), x.slope, x.aspect ?? -1, x.roadD ?? -1, ST_CODE[x.status] ?? 0,
       x.road ? Math.round((x.road.lat - x.lat) * 1e5) : 0, x.road ? Math.round((x.road.lon - x.lon) * 1e5) : 0, x.hRoad != null ? Math.round(x.hRoad) : -999,
-      x.chanA === -1 ? -1 : Math.round((x.chanA || 0) / 100), x.seaD ?? -1, x.area, x.note || '']),
+      x.chanA === -1 ? -1 : Math.round((x.chanA || 0) / 100), x.seaD ?? -1, x.area, x.note || '', x.accD ?? -1]),
   };
   const u8 = new TextEncoder().encode(JSON.stringify(c));
   if (typeof CompressionStream !== 'undefined') return 'z' + b64url(await deflate(u8));
@@ -1379,6 +1398,7 @@ async function unpackPlan(s) {
     elev: a[4], slope: a[5], aspect: a[6] < 0 ? null : a[6], roadD: a[7] < 0 ? null : a[7], status: ST_FROM[a[8]] || 'new',
     road: a[7] < 0 ? null : { lat: r6(a[0] + a[9] / 1e5), lon: r6(a[1] + a[10] / 1e5) }, hRoad: a[11] === -999 ? null : a[11],
     chanA: a[12] === -1 ? -1 : a[12] * 100, seaD: a[13] < 0 ? null : a[13], area: a[14], note: a[15] || '',
+    accD: a[16] == null || a[16] < 0 ? null : a[16],
   }));
   return { v: 1, made: c.m, bbox: c.b ? { w: c.b[0], s: c.b[1], e: c.b[2], n: c.b[3] } : null, opt: normOpt(c.o), ctx: null, info: {}, cands };
 }

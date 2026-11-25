@@ -220,9 +220,10 @@ def run_pc(br, base, photo):
     pg.screenshot(path=os.path.join(OUT, "pc_06_nav.png"))
 
     # 再読み込みしても残る
+    n_before = pg.evaluate("window.__rotou.plan.cands.length")
     pg.reload(); ready(pg); time.sleep(1)
     st = pg.evaluate("[window.__rotou.plan.cands.length, window.__rotou.recs.length, !!window.__rotou.map.getLayer('heat')]")
-    check(S, "読み込み直しても候補・記録・色の地図が残る", st[0] == len(p2["cands"]) and st[1] == 2 and st[2], str(st))
+    check(S, "読み込み直しても候補・記録・色の地図が残る", st[0] == n_before and st[1] == 2 and st[2], f"{st}（前 {n_before} 件）")
 
     # 書き出し
     pg.click("#tabs button[data-tab=rec]")

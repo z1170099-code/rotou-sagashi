@@ -204,6 +204,9 @@ function ROTOU_WORKER() {
     // 4) 道路・沢・崖記号・海からの距離
     prog('道路・沢・崖・海からの距離を計算しています');
     const road = edt(W, H, m.road);
+    // 徒歩道は「歩いて近づけるか」の目安だけに使う（切土の手がかりには使わない）
+    let pathD = null;
+    if (m.path) { const both = new Uint8Array(n); for (let i = 0; i < n; i++) both[i] = m.road[i] | m.path[i]; pathD = edt(W, H, both).d; }
     const ch = edt(W, H, chan);
     const rockD = edt(W, H, m.rock).d;
     const earthD = edt(W, H, m.earth).d;
@@ -294,7 +297,7 @@ function ROTOU_WORKER() {
 
     G = {
       key: m.key, W, H, res, inner, iw, ih, elev, slope, acc,
-      roadD: road.d, roadSrc: road.src, chanD: ch.d, chanSrc: ch.src, water: m.water,
+      roadD: road.d, roadSrc: road.src, accD: pathD || road.d, chanD: ch.d, chanSrc: ch.src, water: m.water,
       rockD, earthD, seaD, mount, relief, B, bw, rrimImg,
       stats: { ms: Date.now() - t0, nChan, nSea, landFrac: nValid / (iw * ih) },
     };
@@ -460,7 +463,9 @@ function ROTOU_WORKER() {
         chanA = G.water[s] ? -1 : G.acc[s] * res * res;
       }
       const bi = ((gy / G.B) | 0) * G.bw + ((gx / G.B) | 0);
+      const ad = G.accD[i] * res;
       return {
+        accD: ad < 5000 ? ad : null,
         x: gx, y: gy, score: sc[p.k], rankKey: p.rankKey, area: p.area,
         cues: best,
         elev: G.elev[i], slope: G.slope[i], aspect: aspectAt(gx, gy),
