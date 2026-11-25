@@ -115,8 +115,12 @@ def run_pc(br, base, photo):
     check(S, "候補をさがす", n >= 10, f"{n} 件・{sec:.1f} 秒・{json.dumps({k: plan['info'][k] for k in ('areaKm2', 'frac5', 'secDem', 'secVec', 'secCalc')}, ensure_ascii=False)}")
     check(S, "マーカーと一覧の数が合う", pg.locator(".mk").count() == n and pg.locator("#candList li[data-id]").count() == n)
     check(S, "色の地図が重なる", pg.evaluate("!!window.__rotou.map.getLayer('heat')"))
-    ok_c = all(0 <= c["score"] <= 1 and len(c["cues"]) == 6 and c["elev"] == c["elev"] for c in plan["cands"])
+    ok_c = all(0 <= c["score"] <= 1 and len(c["cues"]) == 7 and c["elev"] == c["elev"] for c in plan["cands"])
     check(S, "候補の値がそろっている", ok_c)
+    town = [c for c in plan["cands"] if c["cues"][6] >= 0.3]
+    nvis = sum(1 for c in plan["cands"] if c.get("svVis"))
+    check(S, "街なかの斜面の候補が出る", len(town) >= 1 and all(c.get("sv") for c in town), f"街なか {len(town)} 件・道から見える {nvis} 件")
+    check(S, "まとめに「道から見える」の数", (f"道から見える {nvis} 件" in pg.inner_text("#sum")) if nvis else True)
     check(S, "海のない範囲で海の距離が空", all(c["seaD"] is None for c in plan["cands"]))
     time.sleep(2); pg.screenshot(path=os.path.join(OUT, "pc_01_search.png"))
 
@@ -165,6 +169,9 @@ def run_pc(br, base, photo):
     # 絞り込み
     pg.click("#candFilter [data-f=star]")
     check(S, "★だけ表示", pg.locator("#candList li[data-id]").count() == 1)
+    pg.click("#candFilter [data-f=sv]")
+    nv = pg.evaluate("window.__rotou.plan.cands.filter(c => c.svVis).length")
+    check(S, "道から見える候補だけ表示", pg.locator("#candList li[data-id]").count() == nv and pg.locator("#candList .tag.sv").count() == nv, f"{nv} 件")
     pg.click("#candFilter [data-f=all]")
 
     # 重ねる地図
@@ -192,7 +199,10 @@ def run_pc(br, base, photo):
     check(S, "候補から記録を作る", pg.is_visible("#recEdit") and pg.input_value("#r_no") == "R1")
     pg.fill("#r_lith", "砂岩泥岩互層"); pg.fill("#r_sd", "N30E40SE"); pg.fill("#r_memo", "層理明瞭\n生痕化石あり")
     pg.click("#r_status button[data-v=covered]")
-    pg.set_input_files("#r_pick", [photo, photo]); time.sleep(2)
+    pg.set_input_files("#r_pick", [photo, photo])
+    # 写真は縮めてから保存するので、PC が混んでいると 2 秒では間に合わないことがある
+    try: pg.wait_for_function("document.querySelectorAll('#r_photos img').length === 2", timeout=10000)
+    except Exception: pass
     check(S, "写真を 2 枚つける", pg.locator("#r_photos img").count() == 2)
     pg.click("#r_photos button[data-del] >> nth=1"); time.sleep(0.8)
     check(S, "写真を 1 枚消す", pg.locator("#r_photos img").count() == 1)
@@ -256,6 +266,12 @@ def run_pc(br, base, photo):
     dlg_click(pg, "閉じる")
     url = pg.evaluate("(async () => { const P = window.__rotou.plan; return location.origin + location.pathname + '#p=' + await window.__rotou.packPlan(P, P.cands.filter(c => c.status !== 'miss')); })()")
     check(S, "QR の中身の長さ", len(url) < 3000, f"{len(url)} 文字")
+    rt = pg.evaluate("""(async (u) => { const P = window.__rotou.plan; const a = P.cands.filter(c => c.status !== 'miss');
+      const b = (await window.__rotou.unpackPlan(u.split('#p=')[1])).cands;
+      const ok = a.length === b.length && a.every((c, i) => c.svVis === b[i].svVis && (c.svD ?? -1) === (b[i].svD ?? -1)
+        && (!c.sv || (Math.abs(c.sv.lat - b[i].sv.lat) < 2e-5 && Math.abs(c.sv.lon - b[i].sv.lon) < 2e-5)) && c.cues.length === b[i].cues.length);
+      return [ok, a.filter(c => c.svVis).length, b.filter(c => c.svVis).length]; })""", url)
+    check(S, "QR で「道から見える」も送れる", rt[0], f"{rt[1]} → {rt[2]} 件")
     errs = errors_of(logs)
     check(S, "エラーなし", not errs, " / ".join(errs[:3]))
     ctx.close()
@@ -354,7 +370,9 @@ def run_geomap(br):
     ctx = br.new_context(viewport={"width": 1300, "height": 850})
     pg = ctx.new_page()
     import pathlib
-    pg.goto(pathlib.Path(GEOMAP).as_uri()); time.sleep(2)
+    # 地図タイルを読み終わるまで待つと、PC が混んでいるとき 30 秒をこえるので、画面の部品がそろった所で進む
+    pg.goto(pathlib.Path(GEOMAP).as_uri(), wait_until="domcontentloaded", timeout=60000)
+    pg.wait_for_function("typeof state !== 'undefined' && !!document.querySelector('#fileIn')", timeout=60000); time.sleep(1)
     pg.set_input_files("#fileIn", os.path.join(OUT, "geomap.json")); time.sleep(2)
     n = pg.evaluate("state.points.length")
     sd = pg.evaluate("state.points.map(p => p.sd)")

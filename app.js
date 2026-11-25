@@ -5,7 +5,7 @@
  */
 'use strict';
 
-const VERSION = '1.1';
+const VERSION = '1.2';
 const PUBLIC_URL = 'https://z1170099-code.github.io/rotou-sagashi/';
 const GSI = 'https://cyberjapandata.gsi.go.jp/xyz';
 const GEO_TILES = 'https://gbank.gsj.jp/seamless/v2/api/1.2/tiles/{z}/{y}/{x}.png';
@@ -19,13 +19,13 @@ const BASES = {
   hill:  { label: '陰影起伏図', url: `${GSI}/hillshademap/{z}/{x}/{y}.png`,  maxzoom: 16 },
   slope: { label: '傾斜量図',   url: `${GSI}/slopemap/{z}/{x}/{y}.png`,      maxzoom: 15 },
 };
-const CUE_LABEL = ['岩がけ', '土がけ', '道路の切土', '沢沿い', '海食崖', '急斜面'];
+const CUE_LABEL = ['岩がけ', '土がけ', '道路の切土', '沢沿い', '海食崖', '急斜面', '街なかの斜面'];
 const STATUS = { new: '未確認', star: '★行きたい', hit: '露頭あり', covered: '覆われていた', miss: '露頭なし' };
 const ST_CODE = { new: 0, star: 1, hit: 2, covered: 3, miss: 4 };
 const ST_FROM = ['new', 'star', 'hit', 'covered', 'miss'];
 const REC_STATUS = { outcrop: '露頭あり', covered: '覆われていた', none: '露頭なし' };
 const REC_TO_CAND = { outcrop: 'hit', covered: 'covered', none: 'miss' };
-const DEF_OPT = { w: { cliff: 1, road: 0.85, stream: 0.8, sea: 0.9, steep: 0.6 }, thr: 0.5, maxN: 40, minSep: 80 };
+const DEF_OPT = { w: { cliff: 1, road: 0.85, stream: 0.8, sea: 0.9, steep: 0.6, town: 0.8 }, thr: 0.5, maxN: 40, minSep: 80, sv: true };
 const MAXPX = 1100;        // 1 辺のマス数の上限（5 m なら約 4.3 km、10 m なら約 8.6 km）
 const BUF_M = 300;         // 沢の計算のため、さがす範囲の外に取る余白
 const CHAN_AREA = 20000;   // 沢とみなす集水面積（m²）= 2 ha
@@ -158,7 +158,7 @@ UI.opt = normOpt(UI.opt);
 function normOpt(o) {
   o = o || {};
   const w = Object.assign({}, DEF_OPT.w, o.w || {});
-  return { w, thr: o.thr ?? DEF_OPT.thr, maxN: o.maxN ?? DEF_OPT.maxN, minSep: o.minSep ?? DEF_OPT.minSep };
+  return { w, thr: o.thr ?? DEF_OPT.thr, maxN: o.maxN ?? DEF_OPT.maxN, minSep: o.minSep ?? DEF_OPT.minSep, sv: o.sv ?? DEF_OPT.sv };
 }
 const saveUI = debounce(() => LS.set('rotou.ui', UI), 300);
 const candById = (id) => (PLAN ? PLAN.cands.find((c) => c.id === id) : null);
@@ -604,7 +604,8 @@ async function loadVectors(g, onProg) {
   const ty0 = Math.floor((gy0 * k) / 256), ty1 = Math.floor(((gy0 + H) * k - 1) / 256);
   const tiles = [];
   for (let ty = ty0; ty <= ty1; ty++) for (let tx = tx0; tx <= tx1; tx++) tiles.push({ x: tx, y: ty });
-  const cats = { road: [], path: [], rock: [], earth: [], water: [], sea: [] };
+  const cats = { road: [], lane: [], path: [], rock: [], earth: [], water: [], sea: [] };
+  const nodes = [];   // 車道の線の端（交差点・行き止まり）
   let nFail = 0;
   await pool(tiles, 6, async (t) => {
     let L;
@@ -633,14 +634,32 @@ async function loadVectors(g, onProg) {
     //   ・橋の下は谷底なので、まわりの谷壁が切土に見えてしまう
     //   ・幅 3 m 未満の道（林道・農道）は大きく削らない。2026-11-25 に白鹿山の上位 24 件を
     //     Google Earth で見たら、3 m 未満の道ぞいの候補はすべて木に覆われていた
+    //  幅 3 m 未満の車道（lane）は、街なかではストリートビューの車が走っていそうな道として使う
     //  「道から何 m」は、細い道・徒歩道も含める
     add(L.RdCL, (c, f) => {
       const kind = Math.floor((c % 100) / 10), part = c % 10;
       if (part === 4) return null;
-      if (kind <= 1 && part !== 3 && f.wid !== '3m未満') return 'road';
+      if (kind <= 1 && part !== 3) return f.wid !== '3m未満' ? 'road' : 'lane';
       if (kind <= 2) return 'path';
       return null;
     });
+    // 交差点・行き止まり：車道の線の端。タイルの縁で切れた端は数えない
+    if (L.RdCL) {
+      const s = 256 / L.RdCL.extent, E = L.RdCL.extent;
+      for (const f of L.RdCL.feats) {
+        if (f.type !== 2) continue;
+        const kind = Math.floor((f.code % 100) / 10), part = f.code % 10;
+        if (kind > 1 || part === 4) continue;
+        for (const pr of f.parts) {
+          if (pr.length < 4) continue;
+          for (const j of [0, pr.length - 2]) {
+            const px = pr[j], py = pr[j + 1];
+            if (px <= 2 || py <= 2 || px >= E - 2 || py >= E - 2) continue;
+            nodes.push((t.x * 256 + px * s) / k - gx0, (t.y * 256 + py * s) / k - gy0);
+          }
+        }
+      }
+    }
     add(L.TpgphLine, (c) => (c === 7509 ? 'rock' : c === 7501 || c === 7502 ? 'earth' : null));
     add(L.WL, () => 'water');
     add(L.RvrCL, () => 'water');
@@ -649,6 +668,13 @@ async function loadVectors(g, onProg) {
   const lw = zA === 15 ? 2 : 1.5;
   const masks = {};
   for (const c of Object.keys(cats)) masks[c] = c === 'sea' ? rasterFill(W, H, cats[c]) : rasterLines(W, H, cats[c], lw);
+  // 同じ交差点に集まる線の端は同じマスに入るので、1 か所として数える
+  masks.node = new Uint8Array(W * H);
+  for (let q = 0; q < nodes.length; q += 2) {
+    const x = Math.floor(nodes[q]), y = Math.floor(nodes[q + 1]);
+    if (x >= 0 && y >= 0 && x < W && y < H) masks.node[y * W + x] = 1;
+  }
+  cats.node = { length: nodes.length / 2 };
   return { masks, nFail, nTiles: tiles.length, counts: Object.fromEntries(Object.entries(cats).map(([a, b]) => [a, b.length])) };
 }
 function rasterLines(W, H, lines, lw) { return raster(W, H, lines, (ctx) => { ctx.lineWidth = lw; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.strokeStyle = '#000'; ctx.stroke(); }); }
@@ -752,11 +778,11 @@ async function runSearch(opt = {}) {
     const m = vec.masks;
     let nSeaFix = 0;
     for (let i = 0; i < m.sea.length; i++) if (m.sea[i] && dem.elev[i] === dem.elev[i]) { dem.elev[i] = NaN; nSeaFix++; }
-    if (window.__rotouDebug) window.__rotouDbg = { g, elev: dem.elev.slice(), sea: m.sea.slice(), rock: m.rock.slice(), road: m.road.slice() };
+    if (window.__rotouDebug) window.__rotouDbg = { g, elev: dem.elev.slice(), sea: m.sea.slice(), rock: m.rock.slice(), road: m.road.slice(), lane: m.lane.slice(), node: m.node.slice() };
     const loaded = await wcall({
       cmd: 'load', key: g.key, W: g.W, H: g.H, res: g.res, inner: g.inner, chanArea: CHAN_AREA,
-      elev: dem.elev, road: m.road, path: m.path, rock: m.rock, earth: m.earth, water: m.water,
-    }, [dem.elev.buffer, m.road.buffer, m.path.buffer, m.rock.buffer, m.earth.buffer, m.water.buffer]);
+      elev: dem.elev, road: m.road, lane: m.lane, path: m.path, node: m.node, rock: m.rock, earth: m.earth, water: m.water,
+    }, [dem.elev.buffer, m.road.buffer, m.lane.buffer, m.path.buffer, m.node.buffer, m.rock.buffer, m.earth.buffer, m.water.buffer]);
     setProg(0.9, '点数をつけています');
     const sc = await wcall({ cmd: 'score', opt: UI.opt });
     const ibox = boxOfGrid(g);
@@ -765,7 +791,7 @@ async function runSearch(opt = {}) {
     const info = {
       areaKm2: (distM({ lat: ibox.n, lon: ibox.w }, { lat: ibox.n, lon: ibox.e }) * distM({ lat: ibox.n, lon: ibox.w }, { lat: ibox.s, lon: ibox.w })) / 1e6,
       frac5: dem.frac5, landFrac: loaded.stats.landFrac, vecFail: vec.nFail, sec: (Date.now() - t0) / 1000,
-      secDem: (t1 - t0) / 1000, secVec: (t2 - t1) / 1000, secCalc: (Date.now() - t2) / 1000, seaFixed: nSeaFix, counts: vec.counts,
+      secDem: (t1 - t0) / 1000, secVec: (t2 - t1) / 1000, secCalc: (Date.now() - t2) / 1000, seaFixed: nSeaFix, counts: vec.counts, townFrac: loaded.stats.townFrac,
     };
     await applyScore(sc, ctx, ibox, { info, rrimUrl });
     setProg(1, '');
@@ -811,6 +837,7 @@ function toCands(r, ctx) {
       elev: r1(c.elev), slope: Math.round(c.slope), aspect: Number.isFinite(c.aspect) ? Math.round(c.aspect) : null,
       roadD: c.roadD != null ? Math.round(c.roadD) : null, road: c.rx >= 0 ? ll(c.rx, c.ry) : null,
       accD: c.accD != null ? Math.round(c.accD) : null,
+      svD: c.svD != null ? Math.round(c.svD) : null, sv: c.sx >= 0 ? ll(c.sx, c.sy) : null, svVis: !!c.svVis,
       hRoad: c.hRoad != null ? r1(c.hRoad) : null, chanA: c.chanA === -1 ? -1 : Math.round(c.chanA),
       seaD: c.seaD != null ? Math.round(c.seaD) : null, status: 'new', note: '',
     };
@@ -871,8 +898,14 @@ function statusTag(s) {
   const cls = { star: 'star', hit: 'hit', miss: 'miss', covered: 'covered' }[s];
   return `<span class="tag ${cls}">${STATUS[s]}</span>`;
 }
+// 道路の切土（2）と街なかの斜面（6）は同じ証拠なので、強いほうだけ見せる（点数も強いほうだけで計算している）
+function shownCues(c) {
+  const v = c.cues.slice();
+  if (v.length > 6) { if (v[6] > v[2]) v[2] = 0; else v[6] = 0; }
+  return v;
+}
 function topCues(c, min = 0.3) {
-  return c.cues.map((v, i) => [v, i]).filter(([v]) => v >= min).sort((a, b) => b[0] - a[0]).map(([, i]) => CUE_LABEL[i]);
+  return shownCues(c).map((v, i) => [v, i]).filter(([v]) => v >= min).sort((a, b) => b[0] - a[0]).map(([, i]) => CUE_LABEL[i]);
 }
 function shortReasons(c) { const t = topCues(c); return t.length ? t.join('・') : '弱い手がかりの重なり'; }
 // 徒歩道のほうが車道より近いときは「山道から」と出す
@@ -889,7 +922,7 @@ function accessText(c) {
   return a.join('・');
 }
 function reasonList(c) {
-  const [rock, earth, road, stream, sea, steep] = c.cues;
+  const [rock, earth, road, stream, sea, steep, town] = shownCues(c);
   const out = [];
   if (rock >= 0.3) out.push('地形図に「岩がけ」の記号がある');
   if (earth >= 0.3) out.push('地形図に「土がけ」の記号がある（切土や崩れた斜面のことも多い）');
@@ -897,6 +930,7 @@ function reasonList(c) {
   if (stream >= 0.3) out.push(`沢沿いの急な斜面（${c.chanA === -1 ? '地形図の川' : `集水面積 約 ${fmtArea(c.chanA)}`}）。河床や攻撃斜面に岩が出やすい`);
   if (sea >= 0.3) out.push(`海岸の急な崖（海から約 ${c.seaD} m）。海食崖や波食棚が見られることがある`);
   if (steep >= 0.3) out.push(`山地の急斜面（傾斜 ${c.slope}°）。土が薄く岩が出やすい`);
+  if (town >= 0.3) out.push(`街なかの道に面した斜面（道から ${c.svD ?? '?'} m）。宅地や道を作るときに削った所で、ストリートビューで見やすい。擁壁・吹付け・石垣のことも多い`);
   if (!out.length) out.push('弱い手がかりがいくつか重なっている');
   return out;
 }
@@ -922,6 +956,8 @@ function renderPlan() {
   const parts = [`<b>候補 ${PLAN.cands.length} 件</b>`];
   if (I.areaKm2) parts.push(`範囲 約 ${I.areaKm2.toFixed(1)} km²`);
   if (PLAN.ctx) parts.push(PLAN.ctx.zA === 15 ? `約 ${PLAN.ctx.res.toFixed(1)} m マス（5 m 標高 ${Math.round((I.frac5 || 0) * 100)}%）` : `約 ${PLAN.ctx.res.toFixed(1)} m マス（10 m 標高）`);
+  const nSv = PLAN.cands.filter((c) => c.svVis).length;
+  if (nSv) parts.push(`道から見える ${nSv} 件`);
   let html = parts.join('・');
   if (I.vecFail) html += `<br><span style="color:var(--warn)">地図データ ${I.vecFail} 枚が読めず、その部分は道路・崖記号を使っていません</span>`;
   if (!PLAN.ctx) html += `<br><span class="small">ほかの端末から受け取った候補です。色の地図を出すには </span><button class="btn" id="btnRecalc" style="min-height:30px;padding:3px 8px">この範囲で計算し直す</button>`;
@@ -932,10 +968,10 @@ function renderPlan() {
 function renderCandList() {
   if (!PLAN) return;
   const f = CAND_FILTER;
-  const L = PLAN.cands.filter((c) => f === 'all' || (f === 'star' && c.status === 'star') || (f === 'new' && c.status === 'new') || (f === 'done' && ['hit', 'miss', 'covered'].includes(c.status)));
+  const L = PLAN.cands.filter((c) => f === 'all' || (f === 'star' && c.status === 'star') || (f === 'new' && c.status === 'new') || (f === 'done' && ['hit', 'miss', 'covered'].includes(c.status)) || (f === 'sv' && c.svVis));
   $('#candList').innerHTML = L.map((c) => `<li data-id="${c.id}" class="${SEL && SEL.id === c.id ? 'sel' : ''}">
     <span class="num ${band(c)} st-${c.status}">${c.n}</span>
-    <div class="li-main"><b>露頭らしさ ${c.score.toFixed(2)}</b> ${statusTag(c.status)}${c.kept ? '<span class="tag">前の計算から</span>' : ''}
+    <div class="li-main"><b>露頭らしさ ${c.score.toFixed(2)}</b> ${statusTag(c.status)}${c.svVis ? '<span class="tag sv" title="道に面していて、ストリートビューで見られそう">道から見える</span>' : ''}${c.kept ? '<span class="tag">前の計算から</span>' : ''}
     <small>${esc(shortReasons(c))}</small><small>${esc(accessText(c))}</small>${c.note ? `<small>📝 ${esc(c.note)}</small>` : ''}</div></li>`).join('')
     || '<li style="cursor:default"><span class="small">この条件の候補はありません。</span></li>';
 }
@@ -973,9 +1009,12 @@ function gearthURL(c) {
   const h = c.aspect != null ? Math.round((c.aspect + 180) % 360) : 0;
   return `https://earth.google.com/web/@${c.lat.toFixed(6)},${c.lon.toFixed(6)},${Math.round(c.elev || 0)}a,380d,35y,${h}h,65t,0r`;
 }
+// ストリートビューの道（街なかの細い道を含む）があればそこから、なければいちばん近い車道から見る
+const svPoint = (c) => (c.sv && c.svD != null && (c.roadD == null || c.svD <= c.roadD) ? { p: c.sv, d: c.svD } : c.road && c.roadD != null ? { p: c.road, d: c.roadD } : null);
 function streetURL(c) {
-  const p = c.road || c;
-  const h = c.road ? Math.round(bearing(c.road, c)) : 0;
+  const sp = svPoint(c);
+  const p = sp ? sp.p : c;
+  const h = sp ? Math.round(bearing(sp.p, c)) : 0;
   return `https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${p.lat.toFixed(6)},${p.lon.toFixed(6)}&heading=${h}&pitch=15&fov=80`;
 }
 const gmapsDir = (p) => `https://www.google.com/maps/dir/?api=1&destination=${p.lat.toFixed(6)},${p.lon.toFixed(6)}`;
@@ -984,7 +1023,8 @@ function showCandDetail(c) {
   $('#findMain').hidden = true;
   const d = $('#candDetail');
   d.hidden = false;
-  const sv = c.road && c.roadD != null && c.roadD <= 200;
+  const sp = svPoint(c);
+  const sv = !!sp && sp.d <= 200;
   const linked = RECS.filter((r) => r.candId === c.id);
   d.innerHTML = `
     <button class="back" data-act="back">‹ 候補の一覧へ</button>
@@ -999,6 +1039,7 @@ function showCandDetail(c) {
       <dt>傾斜</dt><dd>${c.slope}°</dd>
       <dt>斜面の向き</dt><dd>${c.aspect != null ? `${dir8(c.aspect)}向き（${c.aspect}°）` : '—'}</dd>
       <dt>道路から</dt><dd>${roadText(c).replace(/^道から /, '')}</dd>
+      ${c.svVis ? `<dt>道から見えるか</dt><dd>見えそう（${sp && sp.d != null ? `${sp.d} m 先の道に面している` : '道に面している'}）</dd>` : ''}
       <dt>緯度・経度</dt><dd>${c.lat.toFixed(5)}, ${c.lon.toFixed(5)}</dd>
     </dl>
     <h3>見て確かめる</h3>
@@ -1229,7 +1270,7 @@ function buildKML(cands, recs, photoPath) {
   if (cands.length) {
     parts.push('<Folder><name>露頭の候補</name>');
     for (const c of cands) {
-      const html = `<b>露頭らしさ ${c.score.toFixed(2)}</b>（${STATUS[c.status]}）<ul>${reasonList(c).map((r) => `<li>${esc(r)}</li>`).join('')}</ul>標高 ${Math.round(c.elev)} m・傾斜 ${c.slope}°${c.aspect != null ? `・${dir8(c.aspect)}向き` : ''}・道から ${c.roadD != null ? c.roadD + ' m' : '—'}${c.note ? `<br>メモ：${esc(c.note)}` : ''}`;
+      const html = `<b>露頭らしさ ${c.score.toFixed(2)}</b>（${STATUS[c.status]}）<ul>${reasonList(c).map((r) => `<li>${esc(r)}</li>`).join('')}</ul>標高 ${Math.round(c.elev)} m・傾斜 ${c.slope}°${c.aspect != null ? `・${dir8(c.aspect)}向き` : ''}・道から ${c.roadD != null ? c.roadD + ' m' : '—'}${c.svVis ? '・道から見えそう' : ''}${c.note ? `<br>メモ：${esc(c.note)}` : ''}`;
       parts.push(`<Placemark><name>候補${c.n}</name><styleUrl>#${candStyle(c)}</styleUrl><description>${cdata(html)}</description><Point><coordinates>${c.lon},${c.lat},0</coordinates></Point></Placemark>`);
     }
     parts.push('</Folder>');
@@ -1300,7 +1341,7 @@ function exportCandKML() {
 function candGeoJSON() {
   return FC(PLAN.cands.map((c) => ({
     type: 'Feature', geometry: { type: 'Point', coordinates: [c.lon, c.lat] },
-    properties: { no: c.n, score: c.score, status: STATUS[c.status], reasons: shortReasons(c), elev_m: Math.round(c.elev), slope_deg: c.slope, face: c.aspect != null ? dir8(c.aspect) : '', road_m: c.roadD, note: c.note || '' },
+    properties: { no: c.n, score: c.score, status: STATUS[c.status], reasons: shortReasons(c), elev_m: Math.round(c.elev), slope_deg: c.slope, face: c.aspect != null ? dir8(c.aspect) : '', road_m: c.roadD, streetview: c.svVis ? 'yes' : '', note: c.note || '' },
   })));
 }
 function exportCandGJ() {
@@ -1383,7 +1424,8 @@ async function packPlan(plan, cands) {
     v: 1, m: plan.made, b: b ? [r5(b.w), r5(b.s), r5(b.e), r5(b.n)] : null, o: plan.opt,
     c: cands.map((x) => [r5(x.lat), r5(x.lon), Math.round(x.score * 100), x.cues.map((v) => Math.round(v * 9)).join(''), Math.round(x.elev), x.slope, x.aspect ?? -1, x.roadD ?? -1, ST_CODE[x.status] ?? 0,
       x.road ? Math.round((x.road.lat - x.lat) * 1e5) : 0, x.road ? Math.round((x.road.lon - x.lon) * 1e5) : 0, x.hRoad != null ? Math.round(x.hRoad) : -999,
-      x.chanA === -1 ? -1 : Math.round((x.chanA || 0) / 100), x.seaD ?? -1, x.area, x.note || '', x.accD ?? -1]),
+      x.chanA === -1 ? -1 : Math.round((x.chanA || 0) / 100), x.seaD ?? -1, x.area, x.note || '', x.accD ?? -1,
+      x.svD ?? -1, x.sv ? Math.round((x.sv.lat - x.lat) * 1e5) : 0, x.sv ? Math.round((x.sv.lon - x.lon) * 1e5) : 0, x.svVis ? 1 : 0]),
   };
   const u8 = new TextEncoder().encode(JSON.stringify(c));
   if (typeof CompressionStream !== 'undefined') return 'z' + b64url(await deflate(u8));
@@ -1399,6 +1441,8 @@ async function unpackPlan(s) {
     road: a[7] < 0 ? null : { lat: r6(a[0] + a[9] / 1e5), lon: r6(a[1] + a[10] / 1e5) }, hRoad: a[11] === -999 ? null : a[11],
     chanA: a[12] === -1 ? -1 : a[12] * 100, seaD: a[13] < 0 ? null : a[13], area: a[14], note: a[15] || '',
     accD: a[16] == null || a[16] < 0 ? null : a[16],
+    svD: a[17] == null || a[17] < 0 ? null : a[17],
+    sv: a[17] == null || a[17] < 0 ? null : { lat: r6(a[0] + a[18] / 1e5), lon: r6(a[1] + a[19] / 1e5) }, svVis: a[20] === 1,
   }));
   return { v: 1, made: c.m, bbox: c.b ? { w: c.b[0], s: c.b[1], e: c.b[2], n: c.b[3] } : null, opt: normOpt(c.o), ctx: null, info: {}, cands };
 }
@@ -1548,6 +1592,7 @@ function bindSlider(id, get, set, fmt = (v) => v) {
 }
 function syncOptUI() {
   for (const k of Object.keys(DEF_OPT.w)) { const el = $('#w_' + k); el.value = UI.opt.w[k]; el.dispatchEvent(new Event('input')); }
+  $('#o_sv').checked = !!UI.opt.sv;
   for (const k of ['thr', 'maxN', 'minSep']) { const el = $('#o_' + k); el.value = UI.opt[k]; el.dispatchEvent(new Event('input')); }
 }
 
@@ -1579,6 +1624,8 @@ function initUI() {
   bindSlider('o_thr', () => UI.opt.thr, (v) => { UI.opt.thr = v; saveUI(); }, (v) => v.toFixed(2));
   bindSlider('o_maxN', () => UI.opt.maxN, (v) => { UI.opt.maxN = v; saveUI(); });
   bindSlider('o_minSep', () => UI.opt.minSep, (v) => { UI.opt.minSep = v; saveUI(); });
+  $('#o_sv').checked = !!UI.opt.sv;
+  $('#o_sv').addEventListener('change', (e) => { UI.opt.sv = e.target.checked; saveUI(); });
   $('#candFilter').addEventListener('click', (e) => {
     const b = e.target.closest('[data-f]'); if (!b) return;
     CAND_FILTER = b.dataset.f;

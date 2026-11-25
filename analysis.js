@@ -10,6 +10,9 @@
  *   inner    … 余白を除いた「さがす範囲」 {x0,y0,x1,y1}
  *   elev     … 標高（Float32Array、データなしは NaN。海の上もデータなし）
  *   road, rock, earth, water … 地理院ベクトルの線を塗った印（Uint8Array）
+ *   lane     … 幅 3 m 未満の車道の印（街なかならストリートビューの車が走っていそうな道）
+ *   path     … 徒歩道・橋の印（歩いて近づけるかの目安だけ）
+ *   node     … 車道の線の端（交差点・行き止まり）の印。街なかの見分けに使う
  *   chanArea … 沢とみなす集水面積（m²）
  */
 function ROTOU_WORKER() {
@@ -19,6 +22,11 @@ function ROTOU_WORKER() {
   const prog = (text) => post({ cmd: 'progress', text });
   const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
   const ramp = (v, a, b) => clamp01((v - a) / (b - a));
+  const NC = 7;                 // 手がかりの数
+  const TOWN_A = 60, TOWN_B = 180; // 街なかとみなす交差点・行き止まりの数（1 km² あたり）：60 で 0、180 で 1
+  const SV_NEAR = 35;           // ストリートビューの道から見える距離（m）
+  const SV_BONUS = 0.15;        // 見えそうな候補を前に出す量（並べる順だけ。露頭らしさの点数は変えない）
+                                // 街なかの道は撮影されている見込みが高いので満額、山の中の車道は半分
   const DX = [-1, 0, 1, -1, 1, -1, 0, 1];
   const DY = [-1, -1, -1, 0, 0, 1, 1, 1];
 
@@ -204,9 +212,50 @@ function ROTOU_WORKER() {
     // 4) 道路・沢・崖記号・海からの距離
     prog('道路・沢・崖・海からの距離を計算しています');
     const road = edt(W, H, m.road);
-    // 徒歩道は「歩いて近づけるか」の目安だけに使う（切土の手がかりには使わない）
+    const lane = m.lane || new Uint8Array(n);
+    // 徒歩道・細い道は「歩いて近づけるか」の目安に使う（道路の切土の手がかりには使わない）
     let pathD = null;
-    if (m.path) { const both = new Uint8Array(n); for (let i = 0; i < n; i++) both[i] = m.road[i] | m.path[i]; pathD = edt(W, H, both).d; }
+    if (m.path || m.lane) {
+      const both = new Uint8Array(n);
+      for (let i = 0; i < n; i++) both[i] = m.road[i] | lane[i] | (m.path ? m.path[i] : 0);
+      pathD = edt(W, H, both).d;
+    }
+
+    // 4b) 街なからしさ：まわり約 300 m 四方の、交差点・行き止まりの数（1 km² あたり）
+    //     z15 の建物データは大きな建物だけなので、建物ではなく道の形で決める。
+    //     道路の長さの密度では、つづら折りの山道も街なかに見えてしまう（2026-11-26 に白鹿山で確認）。
+    //     地理院タイル 1 枚ずつ数えると、住宅地は 260〜380、村や街のはずれは 100〜170、山林は 6〜46。
+    prog('街なかの道を調べています');
+    const town = new Float32Array(n);
+    let nTown = 0;
+    if (m.node) {
+      const R = Math.max(3, Math.round(150 / res));
+      const W1 = W + 1;
+      const I = new Int32Array(W1 * (H + 1));
+      for (let y = 0; y < H; y++) {
+        let rs = 0;
+        for (let x = 0; x < W; x++) {
+          rs += m.node[y * W + x];
+          I[(y + 1) * W1 + x + 1] = I[y * W1 + x + 1] + rs;
+        }
+      }
+      const cellKm2 = (res * res) / 1e6;
+      for (let y = 0; y < H; y++) {
+        const y0 = Math.max(0, y - R), y1 = Math.min(H, y + R + 1);
+        for (let x = 0; x < W; x++) {
+          const x0 = Math.max(0, x - R), x1 = Math.min(W, x + R + 1);
+          const cnt = I[y1 * W1 + x1] - I[y0 * W1 + x1] - I[y1 * W1 + x0] + I[y0 * W1 + x0];
+          const dens = cnt / ((x1 - x0) * (y1 - y0) * cellKm2);
+          const t = ramp(dens, TOWN_A, TOWN_B);
+          town[y * W + x] = t;
+          if (t >= 0.5) nTown++;
+        }
+      }
+    }
+    // ストリートビューで見られそうな道：幅 3 m 以上の車道すべてと、街なかの細い車道
+    const svMask = new Uint8Array(n);
+    for (let i = 0; i < n; i++) svMask[i] = m.road[i] || (lane[i] && town[i] >= 0.5) ? 1 : 0;
+    const sv = edt(W, H, svMask);
     const ch = edt(W, H, chan);
     const rockD = edt(W, H, m.rock).d;
     const earthD = edt(W, H, m.earth).d;
@@ -298,15 +347,38 @@ function ROTOU_WORKER() {
     G = {
       key: m.key, W, H, res, inner, iw, ih, elev, slope, acc,
       roadD: road.d, roadSrc: road.src, accD: pathD || road.d, chanD: ch.d, chanSrc: ch.src, water: m.water,
+      svD: sv.d, svSrc: sv.src, town,
       rockD, earthD, seaD, mount, relief, B, bw, rrimImg,
-      stats: { ms: Date.now() - t0, nChan, nSea, landFrac: nValid / (iw * ih) },
+      stats: { ms: Date.now() - t0, nChan, nSea, landFrac: nValid / (iw * ih), townFrac: nTown / n },
     };
   }
 
+  /* ---------- 斜面が道の方を向いているか（0〜1） ----------
+     i のマスの下り坂の向きと、i から道の点 s への向きがなす角で決める。
+     60° 以内なら 1、90° で 0（横向き・裏向きの斜面は道から見えない） */
+  function faceAt(i, s) {
+    const W = G.W;
+    const x = i % W, y = (i / W) | 0;
+    const vx = (s % W) - x, vy = ((s / W) | 0) - y;
+    const vl = Math.sqrt(vx * vx + vy * vy);
+    if (vl < 2) return 1;
+    const u = downhill(x, y);
+    if (!u) return 1;
+    return ramp((u[0] * vx + u[1] * vy) / vl, 0, 0.5);
+  }
+  // ストリートビューの道から見えそうか。見えそうなら道の街なからしさに応じて 0.5〜1、見えなければ 0
+  function svVisible(i) {
+    const s = G.svSrc[i];
+    if (s < 0 || G.svD[i] * G.res > SV_NEAR) return 0;
+    const h = G.elev[i] - G.elev[s];
+    return h >= 1 && faceAt(i, s) >= 0.5 ? 0.5 + 0.5 * G.town[s] : 0;
+  }
+
   /* ---------- 1 マスの手がかり（0〜1） ----------
-     out[0] 岩がけ記号, [1] 土がけ記号, [2] 道路の切土, [3] 沢沿い, [4] 海食崖, [5] 山地の急斜面 */
+     out[0] 岩がけ記号, [1] 土がけ記号, [2] 道路の切土, [3] 沢沿い, [4] 海食崖, [5] 山地の急斜面,
+     [6] 街なかの斜面（ストリートビューの道に面した斜面） */
   function cueAt(i, out) {
-    for (let k = 0; k < 6; k++) out[k] = 0;
+    for (let k = 0; k < NC; k++) out[k] = 0;
     const sl = G.slope[i];
     if (sl !== sl) return false;
     const res = G.res, W = G.W;
@@ -332,10 +404,20 @@ function ROTOU_WORKER() {
     const dS = G.seaD[i] * res;
     out[4] = (1 - ramp(dS, 40, 100)) * ramp(sl, 25, 40);
     out[5] = ramp(sl, 35, 55) * M;
+    // 街なかの斜面：住宅地の道ぞいの小さな切土や、寺・公園の丘のへり。
+    //  5 m の格子では高さ数 m の切土は 25〜35° にならされるので、道路の切土より緩い傾斜から数える
+    const dSv = G.svD[i] * res;
+    if (dSv <= SV_NEAR) {
+      const s = G.svSrc[i];
+      const T = G.town[s];
+      const h = G.elev[i] - G.elev[s];
+      if (T > 0 && h > 1.5) out[6] = (1 - ramp(dSv, 15, SV_NEAR)) * ramp(sl, 20, 35) * ramp(h, 1.5, 4) * T * faceAt(i, s);
+    }
     return true;
   }
 
-  function aspectAt(x, y) {
+  // 下り坂の向き（格子の向き：x は東、y は南の単位ベクトル）。平らなときは null
+  function downhill(x, y) {
     const W = G.W, H = G.H, e = G.elev;
     const at = (xx, yy) => {
       xx = Math.max(0, Math.min(W - 1, xx)); yy = Math.max(0, Math.min(H - 1, yy));
@@ -348,22 +430,27 @@ function ROTOU_WORKER() {
       const b = at(x + d, y + r) - at(x + d, y - r);
       if (a === a && b === b) { gx += a; gy += b; cnt++; }
     }
-    if (!cnt) return NaN;
+    if (!cnt) return null;
     const gE = gx / cnt, gS = gy / cnt;
-    if (Math.abs(gE) + Math.abs(gS) < 1e-6) return NaN;
-    // 下り坂の向き = 斜面が向いている方角（北から時計回り）
-    return (Math.atan2(-gE, gS) * 57.29578 + 360) % 360;
+    const L = Math.sqrt(gE * gE + gS * gS);
+    if (L < 1e-6) return null;
+    return [-gE / L, -gS / L];
+  }
+  // 斜面が向いている方角（下り坂の向き、北から時計回り）
+  function aspectAt(x, y) {
+    const u = downhill(x, y);
+    return u ? (Math.atan2(u[0], -u[1]) * 57.29578 + 360) % 360 : NaN;
   }
 
   /* ---------- 点数と候補 ---------- */
   function score(opt) {
     const { W, iw, ih, inner, res } = G;
     const w = opt.w;
-    const wv = [w.cliff, w.cliff * 0.6, w.road, w.stream, w.sea, w.steep];
+    const wv = [w.cliff, w.cliff * 0.6, w.road, w.stream, w.sea, w.steep, w.town ?? 0];
     const thr = opt.thr;
     const sc = new Float32Array(iw * ih);
     const heat = new Uint8ClampedArray(iw * ih * 4);
-    const cu = new Float32Array(6);
+    const cu = new Float32Array(NC);
     let above = 0;
     for (let yy = 0; yy < ih; yy++) {
       for (let xx = 0; xx < iw; xx++) {
@@ -371,7 +458,9 @@ function ROTOU_WORKER() {
         const k = yy * iw + xx;
         if (!cueAt(i, cu)) { sc[k] = -1; continue; }
         let p = 1;
-        for (let c = 0; c < 6; c++) p *= 1 - wv[c] * cu[c];
+        // 道路の切土（2）と街なかの斜面（6）は「道の上の削られた斜面」という同じ証拠なので、強いほうだけ使う
+        for (let c = 0; c < NC; c++) if (c !== 2 && c !== 6) p *= 1 - wv[c] * cu[c];
+        p *= 1 - Math.max(wv[2] * cu[2], wv[6] * cu[6]);
         const s = 1 - p;
         sc[k] = s;
         if (s >= thr) above++;
@@ -429,8 +518,10 @@ function ROTOU_WORKER() {
         }
       }
       const area = cnt * res * res;
-      const rankKey = 0.85 * sc[k] + 0.15 * ramp(Math.log10(Math.max(1, area)), Math.log10(25), Math.log10(3000));
-      return { k, x, y, area, rankKey };
+      const vis = svVisible((y + inner.y0) * W + (x + inner.x0));
+      // 「ストリートビューで見られそうな候補を先に」のときは、見えそうな候補を前に出す
+      const rankKey = 0.85 * sc[k] + 0.15 * ramp(Math.log10(Math.max(1, area)), Math.log10(25), Math.log10(3000)) + (opt.sv ? SV_BONUS * vis : 0);
+      return { k, x, y, area, rankKey, vis: vis > 0 };
     });
     ranked.sort((a, b) => b.rankKey - a.rankKey);
     const top = ranked.slice(0, opt.maxN);
@@ -439,12 +530,12 @@ function ROTOU_WORKER() {
       const gx = p.x + inner.x0, gy = p.y + inner.y0;
       const i = gy * W + gx;
       // 理由は、まわり 3 マスの中でいちばん強い値を使う（点の位置が 1 マスずれても説明が変わらないように）
-      const best = [0, 0, 0, 0, 0, 0];
+      const best = new Array(NC).fill(0);
       for (let dy = -3; dy <= 3; dy++) {
         for (let dx = -3; dx <= 3; dx++) {
           const xx = gx + dx, yy = gy + dy;
           if (xx < inner.x0 || yy < inner.y0 || xx >= inner.x1 || yy >= inner.y1) continue;
-          if (cueAt(yy * W + xx, cu)) for (let c = 0; c < 6; c++) if (wv[c] * cu[c] > best[c]) best[c] = wv[c] * cu[c];
+          if (cueAt(yy * W + xx, cu)) for (let c = 0; c < NC; c++) if (wv[c] * cu[c] > best[c]) best[c] = wv[c] * cu[c];
         }
       }
       // 道路：いちばん近い道路の点
@@ -464,8 +555,13 @@ function ROTOU_WORKER() {
       }
       const bi = ((gy / G.B) | 0) * G.bw + ((gx / G.B) | 0);
       const ad = G.accD[i] * res;
+      // ストリートビューの道のいちばん近い点（街なかの細い道を含むので、上の「道路」とちがうことがある）
+      const svd = G.svD[i] * res;
+      let sx = -1, sy = -1;
+      if (G.svSrc[i] >= 0 && svd < 5000) { sx = G.svSrc[i] % W; sy = (G.svSrc[i] / W) | 0; }
       return {
         accD: ad < 5000 ? ad : null,
+        svD: sx >= 0 ? svd : null, sx, sy, svVis: p.vis, town: G.town[i],
         x: gx, y: gy, score: sc[p.k], rankKey: p.rankKey, area: p.area,
         cues: best,
         elev: G.elev[i], slope: G.slope[i], aspect: aspectAt(gx, gy),

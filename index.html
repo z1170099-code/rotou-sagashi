@@ -77,6 +77,7 @@ ol.list li.sel{background:var(--accent2)}
 .li-main b{font-size:14px}
 .li-main small{display:block;color:var(--muted);font-size:13px;line-height:1.45}
 .tag{display:inline-block;font-size:12px;padding:0 6px;border-radius:4px;background:var(--bg2);color:var(--muted);margin-right:3px}
+.tag.sv{background:#e3eefb;color:#1d4f8a}
 .tag.star{background:#efe7ff;color:var(--star)} .tag.hit{background:#e1f5e9;color:var(--hit)} .tag.miss{background:#eee;color:#555} .tag.covered{background:#f5ebe0;color:var(--covered)}
 .card{border:1px solid var(--line);border-radius:var(--r);padding:12px;margin:8px 0}
 .back{border:0;background:none;color:var(--accent);cursor:pointer;padding:4px 0;font-weight:600}
@@ -175,6 +176,8 @@ dialog::backdrop{background:rgba(0,0,0,.35)}
           <div class="sl"><span>沢沿い</span><input type="range" id="w_stream" min="0" max="1" step="0.05"><output></output></div>
           <div class="sl"><span>海食崖</span><input type="range" id="w_sea" min="0" max="1" step="0.05"><output></output></div>
           <div class="sl"><span>山地の急斜面</span><input type="range" id="w_steep" min="0" max="1" step="0.05"><output></output></div>
+          <div class="sl"><span>街なかの斜面</span><input type="range" id="w_town" min="0" max="1" step="0.05"><output></output></div>
+          <label class="radio"><input type="checkbox" id="o_sv"> ストリートビューで見られそうな候補を先に並べる</label>
           <hr style="border:0;border-top:1px solid var(--line)">
           <div class="sl"><span>候補にする点数</span><input type="range" id="o_thr" min="0.3" max="0.9" step="0.05"><output></output></div>
           <div class="sl"><span>候補の数</span><input type="range" id="o_maxN" min="10" max="80" step="5"><output></output></div>
@@ -187,6 +190,7 @@ dialog::backdrop{background:rgba(0,0,0,.35)}
           <button class="chip" data-f="star" aria-pressed="false">★行きたい</button>
           <button class="chip" data-f="new" aria-pressed="false">未確認</button>
           <button class="chip" data-f="done" aria-pressed="false">見に行った</button>
+          <button class="chip" data-f="sv" aria-pressed="false">道から見える</button>
         </div>
         <ol class="list" id="candList"></ol>
         <div id="planTools" hidden>
