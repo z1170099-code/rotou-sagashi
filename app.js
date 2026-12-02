@@ -5,7 +5,7 @@
  */
 'use strict';
 
-const VERSION = '1.2';
+const VERSION = '1.3';
 const PUBLIC_URL = 'https://z1170099-code.github.io/rotou-sagashi/';
 const GSI = 'https://cyberjapandata.gsi.go.jp/xyz';
 const GEO_TILES = 'https://gbank.gsj.jp/seamless/v2/api/1.2/tiles/{z}/{y}/{x}.png';
@@ -25,7 +25,7 @@ const ST_CODE = { new: 0, star: 1, hit: 2, covered: 3, miss: 4 };
 const ST_FROM = ['new', 'star', 'hit', 'covered', 'miss'];
 const REC_STATUS = { outcrop: '露頭あり', covered: '覆われていた', none: '露頭なし' };
 const REC_TO_CAND = { outcrop: 'hit', covered: 'covered', none: 'miss' };
-const DEF_OPT = { w: { cliff: 1, road: 0.85, stream: 0.8, sea: 0.9, steep: 0.6, town: 0.8 }, thr: 0.5, maxN: 40, minSep: 80, sv: true };
+const DEF_OPT = { w: { cliff: 1, road: 0.85, stream: 0.8, sea: 0.9, steep: 0.6, town: 0.6 }, thr: 0.5, maxN: 40, minSep: 80, sv: true, v: 2 };
 const MAXPX = 1100;        // 1 辺のマス数の上限（5 m なら約 4.3 km、10 m なら約 8.6 km）
 const BUF_M = 300;         // 沢の計算のため、さがす範囲の外に取る余白
 const CHAN_AREA = 20000;   // 沢とみなす集水面積（m²）= 2 ha
@@ -158,7 +158,9 @@ UI.opt = normOpt(UI.opt);
 function normOpt(o) {
   o = o || {};
   const w = Object.assign({}, DEF_OPT.w, o.w || {});
-  return { w, thr: o.thr ?? DEF_OPT.thr, maxN: o.maxN ?? DEF_OPT.maxN, minSep: o.minSep ?? DEF_OPT.minSep, sv: o.sv ?? DEF_OPT.sv };
+  // 1.2 のはじめの値（街なか 0.8）のまま保存されていたら、1.3 のはじめの値に直す。自分で変えた値はそのまま
+  if ((o.v || 1) < 2 && w.town === 0.8) w.town = DEF_OPT.w.town;
+  return { w, thr: o.thr ?? DEF_OPT.thr, maxN: o.maxN ?? DEF_OPT.maxN, minSep: o.minSep ?? DEF_OPT.minSep, sv: o.sv ?? DEF_OPT.sv, v: DEF_OPT.v };
 }
 const saveUI = debounce(() => LS.set('rotou.ui', UI), 300);
 const candById = (id) => (PLAN ? PLAN.cands.find((c) => c.id === id) : null);

@@ -63,6 +63,11 @@ def main():
     sys.exit(0 if ok == len(R) else 1)
 
 
+# 地図の部品をネットから読み終わるまで待つと、回線や PC が混んでいるとき 30 秒をこえる。
+# 画面の部品がそろった所で進み、アプリの準備は ready() で待つ
+GO = {"wait_until": "domcontentloaded", "timeout": 60000}
+
+
 def ready(pg):
     pg.wait_for_function("window.__rotouReady === true", timeout=60000)
 
@@ -95,7 +100,7 @@ def run_pc(br, base, photo):
     logs = []
     pg.on("console", lambda m: logs.append(f"{m.type}: {m.text}"))
     pg.on("pageerror", lambda e: logs.append(f"PAGEERROR: {e}"))
-    pg.goto(f"{base}?at={HAKU[0]},{HAKU[1]},14.5")
+    pg.goto(f"{base}?at={HAKU[0]},{HAKU[1]},14.5", **GO)
     ready(pg)
     check(S, "開く", True)
 
@@ -279,7 +284,7 @@ def run_pc(br, base, photo):
     # まるごと読み込み（別の端末のつもり）
     ctx2 = br.new_context(viewport={"width": 1400, "height": 900}, accept_downloads=True)
     p2g = ctx2.new_page()
-    p2g.goto(base); ready(p2g)
+    p2g.goto(base, **GO); ready(p2g)
     p2g.click("#tabs button[data-tab=rec]")
     p2g.set_input_files("#inBackup", bk)
     p2g.wait_for_function("window.__rotou.recs.length === 2", timeout=20000)
@@ -303,7 +308,7 @@ def run_phone(br, base):
     logs = []
     pg.on("pageerror", lambda e: logs.append(f"PAGEERROR: {e}"))
     url = run_pc.qr_url.replace("index.html", "index.html")
-    pg.goto(url); ready(pg); time.sleep(2)
+    pg.goto(url, **GO); ready(pg); time.sleep(2)
     st = pg.evaluate("[window.__rotou.plan ? window.__rotou.plan.cands.length : 0, window.__rotou.plan ? window.__rotou.plan.cands.filter(c => c.status === 'star').length : 0, location.hash]")
     check(S, "QR のリンクで候補を受け取る", st[0] >= 10 and st[1] == 1 and st[2] == "", str(st))
     pg.screenshot(path=os.path.join(OUT, "phone_01_received.png"))
@@ -337,7 +342,7 @@ def run_offline(br, base):
     S = "圏外"
     ctx = br.new_context(viewport={"width": 1200, "height": 800})
     pg = ctx.new_page()
-    pg.goto(f"{base}?at={HAKU[0]},{HAKU[1]},16"); ready(pg)
+    pg.goto(f"{base}?at={HAKU[0]},{HAKU[1]},16", **GO); ready(pg)
     pg.evaluate("navigator.serviceWorker.ready.then(() => true)")
     time.sleep(1)
     if not pg.evaluate("!!navigator.serviceWorker.controller"):

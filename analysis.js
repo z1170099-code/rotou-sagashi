@@ -25,8 +25,9 @@ function ROTOU_WORKER() {
   const NC = 7;                 // 手がかりの数
   const TOWN_A = 60, TOWN_B = 180; // 街なかとみなす交差点・行き止まりの数（1 km² あたり）：60 で 0、180 で 1
   const SV_NEAR = 35;           // ストリートビューの道から見える距離（m）
-  const SV_BONUS = 0.15;        // 見えそうな候補を前に出す量（並べる順だけ。露頭らしさの点数は変えない）
-                                // 街なかの道は撮影されている見込みが高いので満額、山の中の車道は半分
+  const SV_BONUS = 0.1;         // 見えそうな候補を前に出す量（並べる順だけ。露頭らしさの点数は変えない）
+                                // 1.2 では街なかを満額にしたが、2026-12-02 のストリートビュー確認で
+                                // 街なかの斜面は 46 件中 32 件がコンクリートだったので、街なかを特別扱いしない
   const DX = [-1, 0, 1, -1, 1, -1, 0, 1];
   const DY = [-1, -1, -1, 0, 0, 1, 1, 1];
 
@@ -366,12 +367,12 @@ function ROTOU_WORKER() {
     if (!u) return 1;
     return ramp((u[0] * vx + u[1] * vy) / vl, 0, 0.5);
   }
-  // ストリートビューの道から見えそうか。見えそうなら道の街なからしさに応じて 0.5〜1、見えなければ 0
+  // ストリートビューの道から見えそうなら 1、見えなければ 0
   function svVisible(i) {
     const s = G.svSrc[i];
     if (s < 0 || G.svD[i] * G.res > SV_NEAR) return 0;
     const h = G.elev[i] - G.elev[s];
-    return h >= 1 && faceAt(i, s) >= 0.5 ? 0.5 + 0.5 * G.town[s] : 0;
+    return h >= 1 && faceAt(i, s) >= 0.5 ? 1 : 0;
   }
 
   /* ---------- 1 マスの手がかり（0〜1） ----------
@@ -385,12 +386,16 @@ function ROTOU_WORKER() {
     const dRock = G.rockD[i] * res;
     out[0] = dRock <= 8 ? 1 : 1 - ramp(dRock, 8, 20);
     const dEarth = G.earthD[i] * res;
-    out[1] = dEarth <= 8 ? 1 : 1 - ramp(dEarth, 8, 20);
+    // 街なかの土がけ記号は宅地や道の人工斜面で、ストリートビューでは 8 件すべてコンクリートだった（2026-12-02）
+    out[1] = (dEarth <= 8 ? 1 : 1 - ramp(dEarth, 8, 20)) * (1 - 0.8 * G.town[i]);
     const dRoad = G.roadD[i] * res;
     if (dRoad <= 40) {
       const s = G.roadSrc[i];
       const h = G.elev[i] - G.elev[s];
-      if (h === h) out[2] = (1 - ramp(dRoad, 25, 40)) * ramp(sl, 30, 45) * ramp(h, 1.5, 5);
+      // 傾斜は 40° で 0、50° で 1。2026-12-02 のストリートビュー確認では、道ぞいの切土で岩が見えたのは
+      // 50° 以上で 15 件中 6 件、45〜49° で 16 件中 3 件、40〜44° で 6 件中 1 件。硬い岩は急な切土でも立つが、
+      // 軟らかい所は緩く削られて草や吹付けに覆われる
+      if (h === h) out[2] = (1 - ramp(dRoad, 25, 40)) * ramp(sl, 40, 50) * ramp(h, 1.5, 5);
     }
     const x = i % W, y = (i / W) | 0;
     const M = G.mount[((y / G.B) | 0) * G.bw + ((x / G.B) | 0)];
@@ -405,13 +410,14 @@ function ROTOU_WORKER() {
     out[4] = (1 - ramp(dS, 40, 100)) * ramp(sl, 25, 40);
     out[5] = ramp(sl, 35, 55) * M;
     // 街なかの斜面：住宅地の道ぞいの小さな切土や、寺・公園の丘のへり。
-    //  5 m の格子では高さ数 m の切土は 25〜35° にならされるので、道路の切土より緩い傾斜から数える
+    //  5 m の格子では高さ数 m の切土は 25〜35° にならされるので、道路の切土より緩い傾斜から数える。
+    //  ただし 35° 未満の 27 件で岩が見えたのは 1 件だけだったので、1.3 で 20〜35° から 30〜45° に上げた
     const dSv = G.svD[i] * res;
     if (dSv <= SV_NEAR) {
       const s = G.svSrc[i];
       const T = G.town[s];
       const h = G.elev[i] - G.elev[s];
-      if (T > 0 && h > 1.5) out[6] = (1 - ramp(dSv, 15, SV_NEAR)) * ramp(sl, 20, 35) * ramp(h, 1.5, 4) * T * faceAt(i, s);
+      if (T > 0 && h > 1.5) out[6] = (1 - ramp(dSv, 15, SV_NEAR)) * ramp(sl, 30, 45) * ramp(h, 1.5, 4) * T * faceAt(i, s);
     }
     return true;
   }
