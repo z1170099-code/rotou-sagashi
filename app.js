@@ -5,7 +5,7 @@
  */
 'use strict';
 
-const VERSION = '1.3';
+const VERSION = '1.4';
 const PUBLIC_URL = 'https://z1170099-code.github.io/rotou-sagashi/';
 const GSI = 'https://cyberjapandata.gsi.go.jp/xyz';
 const GEO_TILES = 'https://gbank.gsj.jp/seamless/v2/api/1.2/tiles/{z}/{y}/{x}.png';
@@ -1106,7 +1106,9 @@ async function loadRecs() {
   renderRecs();
 }
 async function saveRec(r) {
+  r.upd = Date.now();   // 同じ記録を 2 つの端末で直したとき、あとで直したほうを残すため
   try { await IDB.put('records', r); } catch (e) { toast('保存できませんでした：' + e.message, 6000); }
+  markDirty([r.id]);
 }
 const saveRecSoon = debounce((r) => { saveRec(r); renderRecs(); }, 400);
 async function newRecord(pos) {
@@ -1141,6 +1143,7 @@ async function recordAtCand(c) {
 function renderRecs() {
   for (const m of recMarkers.values()) m.remove();
   recMarkers.clear();
+  $('#btnRecFit').hidden = RECS.length < 1;
   for (const r of RECS) {
     const el = document.createElement('div');
     el.className = 'mk-rec ' + (r.status === 'outcrop' ? '' : r.status) + (SEL && SEL.type === 'rec' && SEL.id === r.id ? ' sel' : '');
@@ -1164,7 +1167,7 @@ function renderRecs() {
 const thumbURLs = new Map();
 async function photoURL(id) {
   if (thumbURLs.has(id)) return thumbURLs.get(id);
-  const p = await IDB.get('photos', id);
+  const p = await getPhoto(id);
   if (!p) return '';
   const u = URL.createObjectURL(p.blob);
   thumbURLs.set(id, u);
@@ -1181,14 +1184,18 @@ function openRec(id) {
   setTab('rec');
   $('#recMain').hidden = true;
   $('#recEdit').hidden = false;
-  $('#r_no').value = r.no;
-  $('#r_lith').value = r.lith;
-  $('#r_sd').value = r.sd;
-  $('#r_memo').value = r.memo;
+  fillRecForm(r);
+  flyTo(r.lat, r.lon, Math.max(map.getZoom(), 16));
+}
+function fillRecForm(r) {
+  // 入力中の欄は書きかえない（ほかの端末の変更が届いたときに、打っている文字が消えないように）
+  for (const [id, k] of [['r_no', 'no'], ['r_lith', 'lith'], ['r_sd', 'sd'], ['r_memo', 'memo']]) {
+    const el = $('#' + id);
+    if (document.activeElement !== el) el.value = r[k] ?? '';
+  }
   $$('#r_status button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.v === r.status)));
   fillRecPos(r);
   renderPhotos(r);
-  flyTo(r.lat, r.lon, Math.max(map.getZoom(), 16));
 }
 function fillRecPos(r) {
   const src = { gps: 'GPS', cand: '候補の位置', map: '地図で指定', center: '地図の中心' }[r.posSrc] || '';
@@ -1234,6 +1241,7 @@ async function delPhoto(id) {
   if (!r) return;
   r.photos = r.photos.filter((p) => p !== id);
   try { await IDB.del('photos', id); } catch { /* なければよい */ }
+  await markGone([phPath(id)]);
   await saveRec(r);
   renderPhotos(r); renderRecs();
 }
@@ -1242,7 +1250,301 @@ async function delRec(r) {
   for (const p of r.photos) { try { await IDB.del('photos', p); } catch { /* 続ける */ } }
   await IDB.del('records', r.id);
   RECS = RECS.filter((x) => x.id !== r.id);
+  await markGone([recPath(r.id), ...r.photos.map(phPath)], r.id);
   closeRec();
+}
+function fitRecs() {
+  if (!RECS.length) { toast('記録がありません'); return; }
+  if (isMobile()) setSheet('min');
+  if (RECS.length === 1) { flyTo(RECS[0].lat, RECS[0].lon, 16); return; }
+  const b = new maplibregl.LngLatBounds();
+  for (const r of RECS) b.extend([r.lon, r.lat]);
+  const pad = isMobile() ? { top: 70, bottom: 90, left: 40, right: 40 } : 70;
+  setTimeout(() => map.fitBounds(b, { padding: pad, maxZoom: 16, duration: 800 }), isMobile() ? 280 : 0);
+}
+
+/* ===================== クラウドに自動で保存（GitHub の非公開リポジトリ） ===================== */
+// 記録は records/<id>.json、写真は photos/<id>.jpg に 1 つずつ置く。別の記録は別のファイルなので、
+// PC とスマホで同じころに記録してもぶつからない。同じ記録を両方で直したときは、あとで直したほう（upd）が残る。
+// 圏外で書いた記録は「送る記録」として端末に覚えておき、電波が戻ったら送る。
+const GH_API = 'https://api.github.com';
+const TOKEN_URL = 'https://github.com/settings/personal-access-tokens/new?name=rotou-records&description='
+  + encodeURIComponent('露頭さがしの記録と写真を保存する') + '&expires_in=366&contents=write';
+const recPath = (id) => `records/${id}.json`;
+const phPath = (id) => `photos/${id}.jpg`;
+const SYNC = { cfg: LS.get('rotou.sync', null), st: null, busy: false, again: false, last: 0, err: '', fails: 0 };
+// SYNC.st（IndexedDB の kv 'sync'）：{ repo, shas: {ファイル: GitHub の sha}, dirty: [送る記録の id], gone: [消すファイル] }
+async function syncState() {
+  if (SYNC.st) return SYNC.st;
+  let st = null;
+  try { st = await IDB.get('kv', 'sync'); } catch { /* なくてよい */ }
+  const repo = SYNC.cfg ? SYNC.cfg.repo : '';
+  SYNC.st = st && st.repo === repo ? st : { repo, shas: {}, dirty: [], gone: [] };
+  return SYNC.st;
+}
+async function saveSyncState() { try { await IDB.put('kv', SYNC.st, 'sync'); } catch { /* 次の同期でやり直す */ } }
+const syncSoon = debounce(() => syncNow(), 2500);
+async function markDirty(ids) {
+  if (!SYNC.cfg) return;
+  const st = await syncState();
+  for (const id of ids) if (!st.dirty.includes(id)) st.dirty.push(id);
+  await saveSyncState(); renderSync(); syncSoon();
+}
+async function markGone(paths, recId) {
+  if (!SYNC.cfg) return;
+  const st = await syncState();
+  for (const p of paths) if (!st.gone.includes(p)) st.gone.push(p);
+  if (recId) st.dirty = st.dirty.filter((x) => x !== recId);
+  await saveSyncState(); renderSync(); syncSoon();
+}
+async function gh(path, o = {}) {
+  const r = await fetch(GH_API + path, {
+    method: o.method || 'GET', cache: 'no-store',
+    headers: Object.assign({ Authorization: 'Bearer ' + SYNC.cfg.token, Accept: 'application/vnd.github+json' }, o.body ? { 'Content-Type': 'application/json' } : {}),
+    body: o.body ? JSON.stringify(o.body) : undefined,
+  });
+  if (r.status === 204) return null;
+  const js = await r.json().catch(() => ({}));
+  if (!r.ok) { const e = new Error(js.message || r.statusText || String(r.status)); e.status = r.status; throw e; }
+  return js;
+}
+function b64std(u8) { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); }
+function unb64std(s) { const b = atob(s.replace(/\s/g, '')); const u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; }
+// GitHub と同じ計算でファイルの sha を出す。同じ中身なら送らない（むだな更新をしない）
+async function gitSha(u8) {
+  if (!(window.crypto && crypto.subtle)) return '';
+  const head = new TextEncoder().encode(`blob ${u8.length}\0`);
+  const all = new Uint8Array(head.length + u8.length); all.set(head); all.set(u8, head.length);
+  return [...new Uint8Array(await crypto.subtle.digest('SHA-1', all))].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+async function ghTree() {
+  const m = new Map();
+  try {
+    const js = await gh(`/repos/${SYNC.cfg.repo}/git/trees/${encodeURIComponent(SYNC.cfg.branch)}?recursive=1`);
+    for (const t of js.tree || []) if (t.type === 'blob') m.set(t.path, t.sha);
+  } catch (e) { if (e.status !== 409) throw e; }   // 409 は中身が空のリポジトリ
+  return m;
+}
+const ghBlob = async (sha) => unb64std((await gh(`/repos/${SYNC.cfg.repo}/git/blobs/${sha}`)).content);
+async function ghPut(path, u8, sha, msg) {
+  const body = { message: msg, content: b64std(u8), branch: SYNC.cfg.branch };
+  if (sha) body.sha = sha;
+  return (await gh(`/repos/${SYNC.cfg.repo}/contents/${path}`, { method: 'PUT', body })).content.sha;
+}
+const ghDel = (path, sha, msg) => gh(`/repos/${SYNC.cfg.repo}/contents/${path}`, { method: 'DELETE', body: { message: msg, sha, branch: SYNC.cfg.branch } });
+const recBytes = (r) => new TextEncoder().encode(JSON.stringify(r, null, 1));
+
+async function syncNow() {
+  if (!SYNC.cfg) return false;
+  if (SYNC.busy) { SYNC.again = true; return false; }
+  if (!navigator.onLine) { SYNC.err = 'net'; renderSync(); return false; }
+  SYNC.busy = true; SYNC.again = false; renderSync();
+  let changed = false;
+  const st = await syncState();
+  const isDirty = (id) => st.dirty.includes(id);
+  const undirty = (id) => { st.dirty = st.dirty.filter((x) => x !== id); };
+  try {
+    const remote = await ghTree();
+    for (const [p, sha] of remote) if (p.startsWith('photos/')) st.shas[p] = sha;   // 写真はあとで見るときに取りにいく
+    // 1) ほかの端末で書いた記録・直した記録を取りこむ
+    for (const [p, sha] of remote) {
+      const m = /^records\/(.+)\.json$/.exec(p);
+      if (!m || st.shas[p] === sha || st.gone.includes(p)) continue;
+      let rr = null;
+      try { rr = JSON.parse(new TextDecoder().decode(await ghBlob(sha))); } catch (e) { if (e.status) throw e; }
+      if (!rr || rr.id !== m[1] || typeof rr.lat !== 'number' || typeof rr.lon !== 'number') { st.shas[p] = sha; continue; }
+      if (!Array.isArray(rr.photos)) rr.photos = [];
+      const r = recById(rr.id);
+      if (!r || !isDirty(r.id) || (rr.upd || rr.time) > (r.upd || r.time)) {
+        await applyRemoteRec(rr); undirty(rr.id); changed = true;
+      }
+      st.shas[p] = sha;
+    }
+    // ほかの端末で消された記録を消す（この端末で直したばかりの記録は残して送り直す）
+    for (const p of Object.keys(st.shas)) {
+      if (remote.has(p)) continue;
+      delete st.shas[p];
+      const m = /^records\/(.+)\.json$/.exec(p);
+      if (m && recById(m[1]) && !isDirty(m[1])) { await dropLocalRec(m[1]); changed = true; }
+    }
+    await saveSyncState();
+    // 2) この端末で消したものをクラウドからも消す
+    for (const p of [...st.gone]) {
+      if (remote.has(p)) await ghDel(p, remote.get(p), '記録・写真を消す');
+      remote.delete(p); delete st.shas[p];
+      st.gone = st.gone.filter((x) => x !== p);
+      await saveSyncState();
+    }
+    // 3) この端末で書いた記録と写真を送る（写真が先。記録だけ届いて写真がない、を避ける）
+    for (const id of [...st.dirty]) {
+      const r = recById(id);
+      if (!r) { undirty(id); continue; }
+      for (const pid of r.photos) {
+        if (remote.has(phPath(pid))) continue;
+        const ph = await IDB.get('photos', pid);
+        if (!ph) continue;
+        const sha = await ghPut(phPath(pid), new Uint8Array(await ph.blob.arrayBuffer()), null, `${r.no} の写真`);
+        remote.set(phPath(pid), sha);
+      }
+      const upd = r.upd, p = recPath(id), u8 = recBytes(r);
+      if ((await gitSha(u8)) !== remote.get(p)) remote.set(p, await ghPut(p, u8, remote.get(p), `${r.no} を保存`));
+      if (r.upd === upd) undirty(id);   // 送っている間に直されたら、もう一度送る
+      st.shas[p] = remote.get(p);
+      await saveSyncState();
+    }
+    st.shas = Object.fromEntries(remote);
+    st.at = Date.now();
+    await saveSyncState();
+    SYNC.last = Date.now(); SYNC.err = ''; SYNC.fails = 0;
+  } catch (e) {
+    const s = e.status;
+    const net = !s && e instanceof TypeError && /fetch|network|load/i.test(e.message);
+    SYNC.err = s === 401 ? 'token' : s === 403 || s === 404 ? 'repo' : s === 409 || s === 422 ? 'conflict' : net ? 'net' : 'other';
+    SYNC.errMsg = e.message;
+    // ほかの端末と同時に書いてぶつかったときは、読み直してやり直す（3 回まで）
+    if (SYNC.err === 'conflict' && ++SYNC.fails <= 3) SYNC.again = true;
+  } finally {
+    SYNC.busy = false;
+    if (changed) {
+      RECS.sort((a, b) => a.time - b.time);
+      renderRecs();
+      if (CUR_REC) fillRecForm(CUR_REC);
+    }
+    renderSync();
+    if (SYNC.again && SYNC.cfg) { SYNC.again = false; setTimeout(syncNow, 1200); }
+  }
+  return !SYNC.err;
+}
+async function applyRemoteRec(rr) {
+  const r = recById(rr.id);
+  if (r) {
+    for (const p of r.photos) if (!rr.photos.includes(p)) { try { await IDB.del('photos', p); } catch { /* なくてよい */ } }
+    Object.assign(r, rr);
+  } else RECS.push(rr);
+  await IDB.put('records', r || rr);
+}
+async function dropLocalRec(id) {
+  const r = recById(id);
+  if (!r) return;
+  for (const p of r.photos) { try { await IDB.del('photos', p); } catch { /* 続ける */ } }
+  await IDB.del('records', id);
+  RECS = RECS.filter((x) => x !== r);
+  if (CUR_REC === r) closeRec();
+}
+// 写真：この端末になければクラウドから取ってきて端末に入れる（ほかの端末で撮った写真）
+const photoLoading = new Map();
+async function getPhoto(id) {
+  const p = await IDB.get('photos', id).catch(() => null);
+  if (p || !SYNC.cfg || !navigator.onLine) return p || null;
+  if (!photoLoading.has(id)) {
+    photoLoading.set(id, (async () => {
+      const st = await syncState();
+      const sha = st.shas[phPath(id)];
+      if (!sha) return null;
+      const r = RECS.find((x) => x.photos.includes(id));
+      const ph = { id, recId: r ? r.id : null, blob: new Blob([await ghBlob(sha)], { type: 'image/jpeg' }), time: Date.now() };
+      try { await IDB.put('photos', ph); } catch { /* 入らなくても表示はする */ }
+      return ph;
+    })().catch(() => null).finally(() => setTimeout(() => photoLoading.delete(id), 0)));
+  }
+  return photoLoading.get(id);
+}
+function cleanRepo(s) {
+  return String(s || '').trim().replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/\/+$/, '');
+}
+function syncKey() { return b64url(new TextEncoder().encode(JSON.stringify({ r: SYNC.cfg.repo, t: SYNC.cfg.token }))); }
+function parseKey(s) {
+  try { const o = JSON.parse(new TextDecoder().decode(unb64url(s))); return o && o.r && o.t ? o : null; } catch { return null; }
+}
+async function connectSync(repo, token) {
+  token = String(token || '').trim();
+  // 「スマホもつなぐ」のリンクを貼られたときも受けつける
+  const k = /#k=([\w-]+)/.exec(token);
+  if (k) { const o = parseKey(k[1]); if (o) { repo = o.r; token = o.t; } }
+  repo = cleanRepo(repo);
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) { toast('リポジトリは「アカウント名/リポジトリ名」の形で入れてください', 5000); return false; }
+  if (!token) { toast('トークンを入れてください'); return false; }
+  const old = SYNC.cfg;
+  SYNC.cfg = { repo, token, branch: 'main' };
+  let info;
+  try { info = await gh(`/repos/${repo}`); }
+  catch (e) {
+    SYNC.cfg = old;
+    toast(e.status === 401 ? 'トークンが正しくないか、期限が切れています'
+      : e.status === 403 || e.status === 404 ? 'リポジトリが見つかりません。トークンを作るとき、このリポジトリを選んだか確かめてください'
+        : 'GitHub につながりません（' + e.message + '）', 7000);
+    return false;
+  }
+  if (!info.private && !(await confirmDlg(`${esc(repo)} は<b>公開</b>リポジトリです。記録の位置や写真をだれでも見られるようになります。それでもつなぎますか？`, 'つなぐ'))) { SYNC.cfg = old; return false; }
+  SYNC.cfg.branch = info.default_branch || 'main';
+  LS.set('rotou.sync', SYNC.cfg);
+  SYNC.st = null;
+  // まだクラウドにない記録と、前の同期のあとで直した記録を送る（同じ中身なら送らない）。
+  // 前に同期した記録を全部送ると、切っている間にほかの端末で消した記録が生き返る
+  const st = await syncState();
+  await markDirty(RECS.filter((r) => !st.shas[recPath(r.id)] || (r.upd || r.time) > (st.at || 0)).map((r) => r.id));
+  $('#s_token').value = '';
+  SYNC.re = false;
+  renderSync();
+  toast('クラウドにつなぎました');
+  await syncNow();
+  return true;
+}
+async function disconnectSync() {
+  const st = SYNC.st, n = st ? st.dirty.length + st.gone.length : 0;
+  const warn = n ? `<br><b>まだ送っていない記録が ${n} 件あります。</b>` : '';
+  if (!(await confirmDlg(`この端末とクラウドの接続を切ります。記録はこの端末に残ります。${warn}`, '切る'))) return;
+  LS.del('rotou.sync');
+  SYNC.cfg = null; SYNC.err = ''; SYNC.re = false;
+  renderSync();
+  toast('接続を切りました');
+}
+async function showSyncQR() {
+  if (!SYNC.cfg) return;
+  const url = appBase() + '#k=' + syncKey();
+  let svg = '';
+  try { const qr = qrcode(0, 'M'); qr.addData(url); qr.make(); svg = qr.createSvgTag({ cellSize: 4, margin: 4, scalable: true }); }
+  catch { svg = '<p>QR コードを作れませんでした。</p>'; }
+  const html = `<h3 style="margin-top:0">スマホのカメラで読み取ってください</h3>
+    <div id="qrBox">${svg}</div>
+    <p class="small">スマホの露頭さがしが開き、同じクラウドにつながります。<b>この QR にはトークン（合いかぎ）が入っています。</b>人に見せたり、写真に残したりしないでください。</p>`;
+  const v = await dlg(html, [['リンクをコピー', 'copy'], ['閉じる', null, 'primary']]);
+  if (v === 'copy') { try { await navigator.clipboard.writeText(url); toast('リンクをコピーしました'); } catch { toast('コピーできませんでした'); } }
+}
+function renderSync() {
+  const on = !!SYNC.cfg, st = SYNC.st;
+  const n = on && st ? st.dirty.length + st.gone.length : 0;
+  $('#syncOff').hidden = on && !SYNC.re; $('#syncOn').hidden = !on;
+  if (on) $('#syncRepo').textContent = SYNC.cfg.repo;
+  let s, cls = '';
+  if (!on) s = '記録はこの端末の中に保存されます。下の「クラウドに自動で保存」をつなぐと、PC とスマホの記録がまとめて見られます。';
+  else if (SYNC.busy) s = 'クラウドと同期しています…';
+  else if (SYNC.err === 'token') { s = 'トークンが使えなくなりました（期限切れかもしれません）。下で作り直して「つなぎ直す」を押してください。'; cls = 'bad'; }
+  else if (SYNC.err === 'repo') { s = 'クラウドに書きこめません。トークンにこのリポジトリへの「Contents の読み書き」がついているか確かめてください。'; cls = 'bad'; }
+  else if (SYNC.err === 'net') s = n ? `電波がないので、送っていない記録が ${n} 件あります。つながったら自動で送ります。` : '電波がないので、クラウドとは同期していません。';
+  else if (SYNC.err) { s = `同期できませんでした（${SYNC.errMsg || SYNC.err}）。しばらくして「いま同期する」を押してください。`; cls = 'bad'; }
+  else if (n) s = `クラウドに送る記録が ${n} 件あります。`;
+  else if (SYNC.last) s = `クラウドと同じです（${timeText(SYNC.last)} に確認）。ほかの端末の記録もここに出ます。`;
+  else s = 'クラウドにつないでいます。';
+  const el = $('#syncLine');
+  el.textContent = s;
+  el.className = 'small sync ' + (on ? 'on ' : '') + cls;
+}
+function initSync() {
+  $('#s_repo').value = SYNC.cfg ? SYNC.cfg.repo : (/\.github\.io$/.test(location.hostname) ? location.hostname.split('.')[0] + '/rotou-records' : '');
+  $('#lnkToken').href = TOKEN_URL;
+  $('#btnSyncOn').addEventListener('click', () => connectSync($('#s_repo').value, $('#s_token').value));
+  $('#btnSyncNow').addEventListener('click', async () => { SYNC.fails = 0; if (await syncNow()) toast('クラウドと同期しました'); });
+  $('#btnSyncQR').addEventListener('click', showSyncQR);
+  $('#btnSyncOff').addEventListener('click', disconnectSync);
+  $('#btnSyncRe').addEventListener('click', () => { SYNC.re = true; renderSync(); $('#s_repo').value = SYNC.cfg.repo; $('#s_token').focus(); });
+  const auto = () => { if (SYNC.err !== 'token' && SYNC.err !== 'repo') syncNow(); };
+  addEventListener('online', auto);
+  addEventListener('offline', () => { SYNC.err = 'net'; renderSync(); });
+  // 開き直したとき・ほかのアプリから戻ったとき・開いている間はときどき、ほかの端末の記録を取りにいく
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && Date.now() - SYNC.last > 15000) auto(); });
+  setInterval(() => { if (document.visibilityState === 'visible' && Date.now() - SYNC.last > 75000) auto(); }, 30000);
+  renderSync();
 }
 
 /* ===================== 書き出し ===================== */
@@ -1325,7 +1627,7 @@ async function exportKMZ() {
   const files = [], names = new Map();
   for (const r of RECS) {
     for (let i = 0; i < r.photos.length; i++) {
-      const p = await IDB.get('photos', r.photos[i]);
+      const p = await getPhoto(r.photos[i]);
       if (!p) continue;
       const nm = `files/${r.no.replace(/[^\w-]/g, '_')}_${i + 1}.jpg`;
       files.push({ name: nm, data: new Uint8Array(await p.blob.arrayBuffer()) });
@@ -1378,7 +1680,7 @@ function exportCSV() {
 const blobToDataURL = (b) => new Promise((res, rej) => { const f = new FileReader(); f.onload = () => res(f.result); f.onerror = () => rej(f.error); f.readAsDataURL(b); });
 async function exportBackup() {
   const photos = [];
-  for (const r of RECS) for (const id of r.photos) { const p = await IDB.get('photos', id); if (p) photos.push({ id: p.id, recId: p.recId, time: p.time, data: await blobToDataURL(p.blob) }); }
+  for (const r of RECS) for (const id of r.photos) { const p = await getPhoto(id); if (p) photos.push({ id: p.id, recId: p.recId, time: p.time, data: await blobToDataURL(p.blob) }); }
   const out = { app: 'rotou-sagashi', v: 1, saved: new Date().toISOString(), plan: PLAN, records: RECS, photos };
   await deliver(`露頭さがし_まるごと_${ymd()}.json`, new Blob([JSON.stringify(out)], { type: 'application/json' }));
 }
@@ -1391,8 +1693,14 @@ async function importBackup(file) {
     const blob = await (await fetch(p.data)).blob();
     await IDB.put('photos', { id: p.id, recId: p.recId, time: p.time, blob }); nP++;
   }
-  for (const r of js.records || []) { await IDB.put('records', r); nR++; }
+  const got = [];
+  for (const r of js.records || []) {
+    const cur = recById(r.id);
+    if (cur && (cur.upd || cur.time) > (r.upd || r.time)) continue;   // この端末のほうが新しい
+    await IDB.put('records', r); got.push(r.id); nR++;
+  }
   await loadRecs();
+  await markDirty(got);
   if (js.plan && js.plan.cands) {
     if (!PLAN || (await confirmDlg(`ファイルの候補 ${js.plan.cands.length} 件で、いまの候補を置きかえますか？`, '置きかえる'))) { await setPlanFromOutside(js.plan, { stay: !!js.records?.length }); }
   }
@@ -1472,8 +1780,20 @@ async function showQR() {
   if (v === 'copy') { try { await navigator.clipboard.writeText(url); toast('リンクをコピーしました'); } catch { toast('コピーできませんでした'); } }
   return url;
 }
+let KEY_HASH = null;
 async function handleHash() {
-  const h = location.hash;
+  const h = KEY_HASH || location.hash;
+  KEY_HASH = null;
+  if (h.startsWith('#k=')) {
+    history.replaceState(null, '', location.pathname + location.search);
+    const o = parseKey(h.slice(3));
+    if (!o) { toast('つなぐためのリンクを読めませんでした'); return; }
+    if (SYNC.cfg && SYNC.cfg.repo === o.r && SYNC.cfg.token === o.t) { toast('もうクラウドにつながっています'); return; }
+    if (!(await confirmDlg(`記録と写真を GitHub の ${esc(o.r)} に自動で保存するようにします。ほかの端末の記録もこの端末に出ます。`, 'つなぐ'))) return;
+    setTab('rec');
+    await connectSync(o.r, o.t);
+    return;
+  }
   if (!h.startsWith('#p=')) return;
   history.replaceState(null, '', location.pathname + location.search);
   let p;
@@ -1693,6 +2013,8 @@ function initUI() {
   $('#btnExpGeomap').addEventListener('click', exportGeomap);
   $('#btnExpCSV').addEventListener('click', exportCSV);
   $('#btnBackup').addEventListener('click', exportBackup);
+  $('#btnRecFit').addEventListener('click', fitRecs);
+  initSync();
   $('#inBackup').addEventListener('change', async (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) await importBackup(f); });
   // 地図タブ
   $('#baseList').innerHTML = Object.entries(BASES).map(([k, b]) => `<label class="radio"><input type="radio" name="base" value="${k}" ${k === UI.base ? 'checked' : ''}> ${b.label}</label>`).join('');
@@ -1718,6 +2040,7 @@ function registerSW() {
 
 /* ===================== はじまり ===================== */
 function init() {
+  if (location.hash.startsWith('#k=')) { KEY_HASH = location.hash; history.replaceState(null, '', location.pathname + location.search); }
   initMap();
   initUI();
   map.on('load', async () => {
@@ -1725,6 +2048,7 @@ function init() {
     await restorePlan();
     await loadRecs();
     await handleHash();
+    syncNow();
     window.__rotouReady = true;
   });
   addEventListener('hashchange', handleHash);
@@ -1734,5 +2058,6 @@ function init() {
 window.__rotou = {
   get plan() { return PLAN; }, get recs() { return RECS; }, get ui() { return UI; }, get map() { return map; },
   runSearch, rescore, packPlan, unpackPlan, showQR, viewBox, selectCand, buildKML,
+  get sync() { return SYNC; }, syncNow,
 };
 init();

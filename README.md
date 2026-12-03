@@ -14,6 +14,19 @@
 4. 出かける前に、Wi-Fi で「地図」タブ →「この画面の範囲を保存」（圏外でも地図が出る）
 5. 現地では候補を選んで「ここまで案内（GPS）」。着いたら「ここで記録する」→ 結果・岩相・走向傾斜・写真・メモ
 6. 「記録」タブから書き出す：Google Earth（写真つき KMZ）、QGIS（GeoJSON）、地質図メーカー（.json を地質図メーカーの「ファイルを読み込む」で開く）、CSV。スマホ ⇄ PC の受け渡しは「まるごと保存」→「まるごと読み込み」
+7. 「クラウドに自動で保存」をつなぐと、記録と写真が GitHub の非公開リポジトリ（z1170099-code/rotou-records）に自動で送られ、つないだ端末すべてに全部の記録が出る（ファイルで移さなくてよい）。「全部を地図で見る」で記録がすべて入るように地図を合わせる
+
+## クラウドに自動で保存（1.4）
+
+- 置き場所は GitHub の非公開リポジトリ。記録 1 件が `records/<id>.json`、写真 1 枚が `photos/<id>.jpg`。候補は送らない
+- つなぎ方：アプリの「トークンを作る」→ GitHub の作成画面（名前 rotou-records・期限 366 日・Contents の読み書きが入った状態で開く）→「Only select repositories」で rotou-records を選ぶ → Generate → 貼って「つなぐ」。2 台目は「スマホもつなぐ（QR）」を読み取る（QR の `#k=` にリポジトリ名とトークンが入る。開いたらすぐアドレスから消す）
+- トークンは端末の localStorage `rotou.sync` に入る。まるごと保存・QR の候補には入れない
+- 同期するとき：開いたとき、記録を直して 2.5 秒後、電波が戻ったとき、画面に戻ったとき、開いている間は約 1 分半ごと、「いま同期する」
+- 圏外で書いた記録は IndexedDB `kv` の `sync`（`dirty`＝送る記録、`gone`＝消すファイル、`shas`＝前に見たクラウドの中身）に覚えておき、電波が戻ったら送る
+- 別の記録は別のファイルなので、PC とスマホで同時に記録してもぶつからない。同じ記録を両方で直したときは、あとで直したほう（記録の `upd`）が残る
+- 写真はほかの端末で撮ったものを見るときに取りにいき、端末に入れる（圏外で見る写真は、一度電波のある所で開いておく）
+- 中身が同じ記録は送り直さない（GitHub と同じ計算で sha を出して比べる）
+- トークンは 366 日で切れる。切れたら「記録」タブに出るので、作り直して「つなぎ直す」
 
 ## 点数のつけ方
 
@@ -58,7 +71,7 @@
 | `app.js` | 地図・タイルの読み込み・候補・記録・書き出し・QR・圏外用の保存 |
 | `analysis.js` | 計算（Web Worker）。傾斜・集水面積・距離・点数・候補 |
 | `sw.js` | 圏外でも開くための Service Worker。**直したら `SHELL` の数字を上げる** |
-| `tools/e2e_test.py` | 自動試験（Playwright＋Edge、53 項目）。`python tools/e2e_test.py 出力フォルダ` |
+| `tools/e2e_test.py` | 自動試験（Playwright＋Edge、72 項目。クラウドは GitHub のまねで試す）。`python tools/e2e_test.py 出力フォルダ` |
 | `tools/make_icons.py` | アイコンを作る |
 
 ## 直して公開し直す
@@ -73,7 +86,8 @@ GitHub Pages に 1〜2 分で反映される。スマホは一度開き直すと
 
 - 候補：localStorage `rotou.plan.v1`（`cands[]` の id, n, lat, lon, score, cues[7]（1.1 までは 6）, elev, slope, aspect, roadD, road, accD, svD, sv, svVis, hRoad, chanA, seaD, area, status, note）
 - QR の `#p=` は候補 1 件を配列にして後ろに足していく（16 accD、17 svD、18・19 sv の緯度・経度の差 ×1e5、20 svVis）。古い QR も読める
-- 記録：IndexedDB `rotou-sagashi` の `records`（id, no, lat, lon, acc, posSrc, time, status, lith, sd, memo, candId, photos[]）と `photos`（id, recId, blob, time）
+- 記録：IndexedDB `rotou-sagashi` の `records`（id, no, lat, lon, acc, posSrc, time, upd（1.4 から。最後に直した時刻）, status, lith, sd, memo, candId, photos[]）と `photos`（id, recId, blob, time）
+- クラウド：localStorage `rotou.sync`（repo, token, branch）、IndexedDB `kv` の `sync`（repo, shas, dirty, gone）
 - 色の地図：IndexedDB `kv` の `heat`・`rrim`
 
 ## データの出典

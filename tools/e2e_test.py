@@ -5,7 +5,7 @@
   画面の写真・書き出したファイル・結果の一覧（results.json）を出力フォルダに置く。
   ネット（地理院タイル・産総研）につながっている必要がある。
 """
-import io, json, os, socket, subprocess, sys, time, zipfile, xml.etree.ElementTree as ET
+import base64, hashlib, io, json, os, re, socket, subprocess, sys, time, zipfile, xml.etree.ElementTree as ET
 from playwright.sync_api import sync_playwright
 from PIL import Image, ImageDraw
 
@@ -52,6 +52,7 @@ def main():
             br = p.chromium.launch(channel="msedge", headless=True, args=ARGS)
             run_pc(br, base, photo)
             run_phone(br, base)
+            run_sync(br, base, photo)
             run_offline(br, base)
             run_geomap(br)
             br.close()
@@ -335,6 +336,202 @@ def run_phone(br, base):
     sw = pg.evaluate("[document.documentElement.scrollWidth, innerWidth]")
     check(S, "横にはみ出さない", sw[0] <= sw[1], str(sw))
     ctx.close()
+
+
+# ------------------------------------------------------------------ クラウド（GitHub）
+class FakeGitHub:
+    """GitHub の API のうちアプリが使う所だけをまねる（本物のリポジトリは使わない）"""
+    REPO = "me/rotou-records"
+    TOKEN = "tok-good"
+
+    def __init__(self):
+        self.files = {"README.md": b"# rotou-records\n"}
+        self.puts = 0
+
+    @staticmethod
+    def sha(b):
+        return hashlib.sha1(b"blob %d\0" % len(b) + b).hexdigest()
+
+    def count(self, prefix):
+        return sum(1 for k in self.files if k.startswith(prefix))
+
+    def records(self):
+        return [json.loads(v) for k, v in self.files.items() if k.startswith("records/")]
+
+    def handle(self, route):
+        req = route.request
+        h = {"access-control-allow-origin": "*", "access-control-allow-headers": "authorization, content-type, accept",
+             "access-control-allow-methods": "GET, PUT, DELETE, OPTIONS", "content-type": "application/json"}
+        if req.method == "OPTIONS":
+            return route.fulfill(status=204, headers=h)
+        out = lambda st, js: route.fulfill(status=st, headers=h, body=json.dumps(js))
+        if req.headers.get("authorization", "") != "Bearer " + self.TOKEN:
+            return out(401, {"message": "Bad credentials"})
+        u = req.url.split("api.github.com", 1)[1].split("?")[0]
+        pre = "/repos/" + self.REPO
+        if not u.startswith(pre):
+            return out(404, {"message": "Not Found"})
+        u = u[len(pre):]
+        if u == "" and req.method == "GET":
+            return out(200, {"full_name": self.REPO, "private": True, "default_branch": "main", "permissions": {"push": True}})
+        if u.startswith("/git/trees/"):
+            return out(200, {"tree": [{"path": k, "type": "blob", "sha": self.sha(v)} for k, v in self.files.items()], "truncated": False})
+        m = re.match(r"/git/blobs/(\w+)$", u)
+        if m:
+            for v in self.files.values():
+                if self.sha(v) == m.group(1):
+                    return out(200, {"content": base64.encodebytes(v).decode(), "encoding": "base64"})
+            return out(404, {"message": "Not Found"})
+        m = re.match(r"/contents/(.+)$", u)
+        if m:
+            path, body = m.group(1), json.loads(req.post_data or "{}")
+            cur = self.files.get(path)
+            if cur is not None and body.get("sha") != self.sha(cur):
+                return out(409, {"message": "sha does not match"})
+            if req.method == "PUT":
+                if cur is None and body.get("sha"):
+                    return out(422, {"message": "sha given for a new file"})
+                b = base64.b64decode(body["content"]); self.files[path] = b; self.puts += 1
+                return out(201 if cur is None else 200, {"content": {"path": path, "sha": self.sha(b)}})
+            if req.method == "DELETE":
+                if cur is None:
+                    return out(404, {"message": "Not Found"})
+                del self.files[path]
+                return out(200, {"commit": {}})
+        return out(404, {"message": "Not Found"})
+
+
+def wait_until(pg, fn, timeout=20):
+    """Python 側の条件を待つ。待つ間も GitHub のまね（route）が動くように wait_for_timeout で待つ"""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if fn():
+            return True
+        pg.wait_for_timeout(200)
+    return fn()
+
+
+def run_sync(br, base, photo):
+    S = "クラウド"
+    # 本物の GitHub に、アプリと同じ形（Authorization つき）で問い合わせられるか（CORS）。トークンは送らない
+    c0 = br.new_context(); p0 = c0.new_page(); p0.goto(base, **GO); ready(p0)
+    st = p0.evaluate("""fetch('https://api.github.com/repos/z1170099-code/rotou-records', {cache: 'no-store',
+        headers: {Authorization: 'Bearer not-a-token', Accept: 'application/vnd.github+json', 'Content-Type': 'application/json'}})
+        .then(r => r.status).catch(e => 'ERR ' + e.message)""")
+    check(S, "本物の GitHub の API に問い合わせられる（CORS）", st == 401, f"答え {st}（トークンなしなので 401 が正しい）")
+    c0.close()
+
+    gh = FakeGitHub()
+    ca = br.new_context(viewport={"width": 1400, "height": 900}, accept_downloads=True)
+    cb = br.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, is_mobile=True, has_touch=True,
+                        geolocation={"latitude": 35.4985, "longitude": 133.0470, "accuracy": 12}, permissions=["geolocation"])
+    ca.route("https://api.github.com/**", gh.handle)
+    cb.route("https://api.github.com/**", gh.handle)
+    logs = []
+    pa = ca.new_page(); pa.on("pageerror", lambda e: logs.append(f"PAGEERROR(PC): {e}"))
+    pa.goto(f"{base}?at={HAKU[0]},{HAKU[1]},15", **GO); ready(pa)
+    pa.click("#tabs button[data-tab=rec]")
+    check(S, "つなぐ前は「この端末の中」と出る", "この端末の中" in pa.inner_text("#syncLine") and pa.is_visible("#btnSyncOn"))
+    pa.locator("#btnSyncOn").scroll_into_view_if_needed(); pa.screenshot(path=os.path.join(OUT, "sync_00_setup.png"))
+    # つなぐ前に書いた記録（写真つき）
+    pa.click("#btnRecCenter"); pa.wait_for_selector("#recEdit:not([hidden])")
+    pa.fill("#r_lith", "流紋岩"); pa.fill("#r_memo", "PC で書いた")
+    pa.set_input_files("#r_pick", photo)
+    pa.wait_for_function("document.querySelectorAll('#r_photos img').length === 1", timeout=15000)
+    pa.wait_for_timeout(800); pa.click("#btnRecBack")
+    # トークンがちがうと断る
+    pa.fill("#s_repo", gh.REPO); pa.fill("#s_token", "tok-bad"); pa.click("#btnSyncOn")
+    pa.wait_for_function("document.querySelector('#toast').textContent.includes('トークン')", timeout=10000)
+    check(S, "トークンがちがうと断る", pa.evaluate("window.__rotou.sync.cfg") is None, pa.inner_text("#toast"))
+    pa.fill("#s_token", gh.TOKEN); pa.click("#btnSyncOn")
+    ok = wait_until(pa, lambda: gh.count("records/") == 1 and gh.count("photos/") == 1)
+    pa.wait_for_timeout(500)
+    rec0 = gh.records()[0] if gh.records() else {}
+    check(S, "つなぐと、前からある記録と写真が送られる", ok and rec0.get("lith") == "流紋岩", f"記録 {gh.count('records/')}・写真 {gh.count('photos/')}")
+    check(S, "つないだら「クラウドと同じ」", "クラウドと同じ" in pa.inner_text("#syncLine") and pa.is_visible("#btnSyncQR"), pa.inner_text("#syncLine"))
+    check(S, "トークンの欄は空にする", pa.input_value("#s_token") == "")
+    pa.screenshot(path=os.path.join(OUT, "sync_01_pc.png"))
+    pa.click("#btnSyncQR")
+    pa.wait_for_selector("#dlg[open] #qrBox svg", timeout=10000)
+    check(S, "スマホをつなぐ QR", pa.locator("#qrBox svg").count() == 1)
+    pa.screenshot(path=os.path.join(OUT, "sync_02_qr.png"))
+    dlg_click(pa, "閉じる")
+
+    # スマホ：QR のリンクを開くとつながり、PC の記録と写真が出る
+    key = base64.urlsafe_b64encode(json.dumps({"r": gh.REPO, "t": gh.TOKEN}).encode()).decode().rstrip("=")
+    pb = cb.new_page(); pb.on("pageerror", lambda e: logs.append(f"PAGEERROR(スマホ): {e}"))
+    pb.goto(f"{base}#k={key}", **GO)
+    dlg_click(pb, "つなぐ")
+    ready(pb)
+    pb.wait_for_function("window.__rotou.recs.length === 1", timeout=20000)
+    pb.click("#recList li[data-id] >> nth=0")
+    try: pb.wait_for_function("(() => { const i = document.querySelector('#r_photos img'); return i && i.naturalWidth > 0; })()", timeout=15000)
+    except Exception: pass
+    st = pb.evaluate("[location.hash, window.__rotou.recs[0].lith, (document.querySelector('#r_photos img') || {}).naturalWidth || 0]")
+    check(S, "スマホは QR のリンクでつながり、PC の記録と写真が出る", st[0] == "" and st[1] == "流紋岩" and st[2] == 1600, str(st))
+    pb.fill("#r_memo", "スマホで直した"); pb.wait_for_timeout(600)
+    pb.click("#btnRecBack")
+    pb.click("#btnRecCenter"); pb.wait_for_selector("#recEdit:not([hidden])")
+    no_b = pb.input_value("#r_no")
+    pb.fill("#r_lith", "安山岩"); pb.wait_for_timeout(600); pb.click("#btnRecBack")
+    ok = wait_until(pb, lambda: gh.count("records/") == 2 and any(r.get("memo") == "スマホで直した" for r in gh.records()))
+    check(S, "スマホの記録は番号がつづく（R2）", no_b == "R2", no_b)
+    pb.screenshot(path=os.path.join(OUT, "sync_03_phone.png"))
+
+    # PC：ファイルで移さなくても、スマホの記録と直したところが出る
+    pa.click("#btnSyncNow")
+    pa.wait_for_function("window.__rotou.recs.length === 2", timeout=20000); pa.wait_for_timeout(300)
+    st = pa.evaluate("[window.__rotou.recs.map(r => r.lith).join(','), window.__rotou.recs[0].memo, document.querySelectorAll('#recList li[data-id]').length, document.querySelectorAll('.mk-rec').length]")
+    check(S, "スマホの記録が PC にそのまま出る", ok and st[0] == "流紋岩,安山岩" and st[1] == "スマホで直した" and st[2] == 2 and st[3] == 2, str(st))
+
+    # 圏外で書いた記録は、電波が戻ったら送られる
+    cb.set_offline(True); pb.wait_for_timeout(300)
+    pb.click("#btnRecCenter"); pb.wait_for_selector("#recEdit:not([hidden])")
+    pb.fill("#r_lith", "凝灰岩"); pb.wait_for_timeout(3500); pb.click("#btnRecBack")
+    line = pb.inner_text("#syncLine")
+    check(S, "圏外では「送っていない記録」と出る", "送っていない記録が 1 件" in line and gh.count("records/") == 2, line)
+    cb.set_offline(False)
+    ok = wait_until(pb, lambda: gh.count("records/") == 3)
+    check(S, "電波が戻ると自動で送られる", ok, f"クラウドの記録 {gh.count('records/')} 件")
+
+    # PC で消した記録は、スマホからも消える
+    pa.click("#btnSyncNow"); pa.wait_for_function("window.__rotou.recs.length === 3", timeout=20000)
+    pa.click("#recList li[data-id] >> nth=-1"); pa.wait_for_selector("#recEdit:not([hidden])")
+    pa.click("#btnRecDel"); dlg_click(pa, "消す")
+    ok = wait_until(pa, lambda: gh.count("records/") == 2 and gh.count("photos/") == 0)
+    pb.evaluate("window.__rotou.syncNow()")
+    pb.wait_for_function("window.__rotou.recs.length === 2", timeout=20000)
+    check(S, "PC で消した記録はクラウドとスマホからも消える", ok and pb.evaluate("window.__rotou.recs.every(r => r.lith !== '流紋岩')"), f"クラウド {gh.count('records/')} 件・写真 {gh.count('photos/')} 枚")
+
+    # 全部を地図で見る
+    pa.click("#btnRecFit"); pa.wait_for_timeout(1500)
+    inb = pa.evaluate("(() => { const b = window.__rotou.map.getBounds(); return window.__rotou.recs.every(r => b.contains([r.lon, r.lat])); })()")
+    check(S, "全部を地図で見る", inb)
+    pa.screenshot(path=os.path.join(OUT, "sync_04_fit.png"))
+
+    # 同じ中身は送り直さない
+    n_put = gh.puts
+    pa.click("#btnSyncNow"); pa.wait_for_timeout(1500)
+    check(S, "同じ中身は送り直さない", gh.puts == n_put, f"PUT {gh.puts - n_put} 回")
+
+    # 接続を切っても記録は残る
+    pa.click("#btnSyncOff"); dlg_click(pa, "切る"); pa.wait_for_timeout(300)
+    st = pa.evaluate("[window.__rotou.sync.cfg, localStorage.getItem('rotou.sync'), window.__rotou.recs.length]")
+    check(S, "接続を切っても記録は残る", st[0] is None and st[1] is None and st[2] == 2, str(st))
+    # 切っている間にスマホで消した記録は、つなぎ直しても生き返らない。壊れたファイルがあっても止まらない
+    gh.files["records/bad.json"] = b"{broken"
+    pb.click("#recList li[data-id]:has-text('安山岩')"); pb.wait_for_selector("#recEdit:not([hidden])")
+    pb.click("#btnRecDel"); dlg_click(pb, "消す")
+    wait_until(pb, lambda: gh.count("records/") == 2)
+    pa.fill("#s_repo", gh.REPO); pa.fill("#s_token", gh.TOKEN); pa.click("#btnSyncOn")
+    pa.wait_for_function("window.__rotou.sync.cfg && !window.__rotou.sync.busy && window.__rotou.recs.length === 1", timeout=20000)
+    pa.wait_for_timeout(3500)
+    st = pa.evaluate("[window.__rotou.recs.map(r => r.lith).join(','), window.__rotou.sync.err, document.querySelector('#syncLine').textContent]")
+    check(S, "つなぎ直しても、ほかの端末で消した記録は戻らない", st[0] == "凝灰岩" and st[1] == "" and gh.count("records/") == 2, str(st))
+    sw = pb.evaluate("[document.documentElement.scrollWidth, innerWidth]")
+    check(S, "スマホで横にはみ出さない", sw[0] <= sw[1], str(sw))
+    check(S, "エラーなし", not logs, " / ".join(logs[:3]))
+    ca.close(); cb.close()
 
 
 # ------------------------------------------------------------------ 圏外
