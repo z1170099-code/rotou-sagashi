@@ -126,7 +126,8 @@ def run_pc(br, base, photo):
     town = [c for c in plan["cands"] if c["cues"][6] >= 0.3]
     nvis = sum(1 for c in plan["cands"] if c.get("svVis"))
     check(S, "街なかの斜面の候補が出る", len(town) >= 1 and all(c.get("sv") for c in town), f"街なか {len(town)} 件・道から見える {nvis} 件")
-    check(S, "まとめに「道から見える」の数", (f"道から見える {nvis} 件" in pg.inner_text("#sum")) if nvis else True)
+    newc = [c for c in plan["cands"] if not c.get("kept")]
+    check(S, "ストリートビューで見られそうな所だけが候補", len(newc) > 0 and all(c.get("svVis") for c in newc) and "見られそうな所だけ" in pg.inner_text("#sum"), f"{nvis} / {len(newc)} 件")
     check(S, "海のない範囲で海の距離が空", all(c["seaD"] is None for c in plan["cands"]))
     time.sleep(2); pg.screenshot(path=os.path.join(OUT, "pc_01_search.png"))
 
@@ -165,11 +166,21 @@ def run_pc(br, base, photo):
     t0 = time.time(); pg.click("#btnRescore")
     pg.wait_for_function(f"window.__rotou.plan.made !== {plan['made']}", timeout=60000); sec = time.time() - t0
     p2 = pg.evaluate("window.__rotou.plan")
-    road_max = max(c["cues"][2] for c in p2["cands"] if not c.get("kept"))
+    road_max = max((c["cues"][2] for c in p2["cands"] if not c.get("kept")), default=-1)
     star = [c for c in p2["cands"] if c["id"] == first_id]
     check(S, "重みを変えて計算し直す（速い）", road_max == 0 and sec < 15, f"{sec:.1f} 秒・道路の手がかり最大 {road_max}")
     check(S, "★の候補を引きつぐ", len(star) == 1 and star[0]["status"] == "star" and star[0]["note"] == "試験のメモ")
+    # 山の中の候補も出す設定
     pg.click("#btnResetW")
+    pg.select_option("#o_sv", "first")
+    m0 = pg.evaluate("window.__rotou.plan.made")
+    pg.click("#btnRescore"); pg.wait_for_function(f"window.__rotou.plan.made !== {m0}", timeout=60000)
+    p3 = pg.evaluate("window.__rotou.plan")
+    nfree = sum(1 for c in p3["cands"] if not c.get("svVis") and not c.get("kept"))
+    sumt = pg.inner_text("#sum")
+    pg.click("#btnResetW")
+    back = pg.evaluate("[document.querySelector('#o_sv').value, JSON.parse(localStorage.getItem('rotou.ui')||'{}').opt?.sv ?? null]")
+    check(S, "設定で山の中の候補も出せる（はじめの値に戻せる）", nfree > 0 and "道から見える" in sumt and back[0] == "only", f"道から見えない候補 {nfree} 件・戻すと {back[0]}")
     pg.click("#btnRescore"); time.sleep(3)
 
     # 絞り込み

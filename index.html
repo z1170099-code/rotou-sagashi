@@ -68,6 +68,8 @@ details{border:1px solid var(--line);border-radius:var(--r);padding:6px 10px;mar
 summary{cursor:pointer;font-weight:600;padding:4px 0}
 .sl{display:grid;grid-template-columns:7.5em 1fr 2.6em;align-items:center;gap:6px;margin:4px 0;font-size:14px}
 .sl input{width:100%}
+.selrow{display:grid;grid-template-columns:7.5em 1fr;align-items:center;gap:6px;margin:6px 0;font-size:14px}
+.selrow select{min-width:0;font:inherit;padding:6px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:inherit}
 .sl output{text-align:right;font-variant-numeric:tabular-nums;color:var(--muted)}
 #sum{margin:10px 0 4px;font-size:14px}
 .chips{display:flex;flex-wrap:wrap;gap:5px;margin:6px 0}
@@ -184,7 +186,11 @@ dialog::backdrop{background:rgba(0,0,0,.35)}
           <div class="sl"><span>海食崖</span><input type="range" id="w_sea" min="0" max="1" step="0.05"><output></output></div>
           <div class="sl"><span>山地の急斜面</span><input type="range" id="w_steep" min="0" max="1" step="0.05"><output></output></div>
           <div class="sl"><span>街なかの斜面</span><input type="range" id="w_town" min="0" max="1" step="0.05"><output></output></div>
-          <label class="radio"><input type="checkbox" id="o_sv"> ストリートビューで見られそうな候補を先に並べる</label>
+          <label class="selrow"><span>ストリートビュー</span><select id="o_sv">
+            <option value="only">見られそうな所だけ候補にする</option>
+            <option value="first">見られそうな所を先に並べる（山の中も出す）</option>
+            <option value="off">区別しない</option>
+          </select></label>
           <hr style="border:0;border-top:1px solid var(--line)">
           <div class="sl"><span>候補にする点数</span><input type="range" id="o_thr" min="0.3" max="0.9" step="0.05"><output></output></div>
           <div class="sl"><span>候補の数</span><input type="range" id="o_maxN" min="10" max="80" step="5"><output></output></div>
@@ -345,15 +351,17 @@ dialog::backdrop{background:rgba(0,0,0,.35)}
         <li>記録は Google Earth（KMZ）、QGIS（GeoJSON）、地質図メーカーへ書き出せる</li>
       </ol>
       <h3>点数のつけ方</h3>
-      <p>5 m メッシュの標高（ないところは 10 m）と地理院の地図データから、次の 6 つの手がかりを 1 マスずつ 0〜1 で出します。</p>
+      <p>5 m メッシュの標高（ないところは 10 m）と地理院の地図データから、次の 7 つの手がかりを 1 マスずつ 0〜1 で出します。</p>
       <ul style="padding-left:1.3em;margin:4px 0">
         <li><b>崖の記号</b>　地形図の「岩がけ」から 8 m 以内（「土がけ」は 0.6 倍）</li>
-        <li><b>道路の切土</b>　道路から 25 m 以内で、道より 1.5〜5 m 以上高く、傾斜 30〜45° 以上の斜面（道より低い斜面は盛土なので入れない）</li>
+        <li><b>道路の切土</b>　幅 3 m 以上の車道から 25 m 以内で、道より 1.5〜5 m 以上高く、傾斜 40〜50° 以上の斜面（道より低い斜面は盛土なので入れない）</li>
         <li><b>沢沿い</b>　集水面積 2 ha 以上の沢（標高から計算）または地形図の川から 10〜25 m 以内の、傾斜 25〜40° 以上の斜面。沢が大きいほど高い</li>
         <li><b>海食崖</b>　海から 40〜100 m 以内の、傾斜 25〜40° 以上の斜面</li>
         <li><b>山地の急斜面</b>　傾斜 35〜55° 以上。まわり約 200 m の起伏が 15〜40 m より小さい平地や台地では弱める</li>
+        <li><b>街なかの斜面</b>　街なかの道から 15 m 以内で、道より 1.5〜4 m 以上高く、傾斜 30〜45° 以上の、道の方を向いた斜面</li>
       </ul>
       <p>それぞれに重みをかけ、「どれか 1 つでも強ければ高く、重なればさらに高く」なるように合わせます（1 −（1 − 重み×手がかり）の積）。候補は点数の高い所から、ほかの候補と決めた間隔以上はなれた所を選び、点数と高い所の広さで並べます。</p>
+      <p>はじめは、ストリートビューで見られそうな所だけを候補にします。撮影車が走っていそうな道（幅 3 m 以上の車道と、街なかの細い車道）から 35 m 以内で、道より 1 m 以上高く、道の方を向いた斜面です。本当に撮影されているかまでは分からないので、細い道ぞいでは見られないこともあります。山の中の候補も見たいときは「手がかりの重み・細かい設定」の「ストリートビュー」を変えてください。色の地図は、どの設定でも範囲全体の露頭らしさを表します。</p>
       <h3>わからないこと</h3>
       <ul style="padding-left:1.3em;margin:4px 0">
         <li>木や草、コンクリートの吹付け・法枠で覆われているかは分かりません。写真・ストリートビューで確かめてください</li>

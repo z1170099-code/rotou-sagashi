@@ -492,8 +492,11 @@ function ROTOU_WORKER() {
     const hash = new Map();
     const picks = [];
     const limit = opt.maxN * 3;
+    // ストリートビュー：'only' は見られそうなマスだけを候補にする。'first' は並べる順で前に出す（1.4 までの true と同じ）
+    const svMode = opt.sv === true ? 'first' : opt.sv || 'off';
     for (const k of idx) {
       const x = k % iw, y = (k / iw) | 0;
+      if (svMode === 'only' && !svVisible((y + inner.y0) * W + (x + inner.x0))) continue;
       const hx = Math.floor(x / cell), hy = Math.floor(y / cell);
       let ok = true;
       for (let a = -1; a <= 1 && ok; a++) {
@@ -526,7 +529,7 @@ function ROTOU_WORKER() {
       const area = cnt * res * res;
       const vis = svVisible((y + inner.y0) * W + (x + inner.x0));
       // 「ストリートビューで見られそうな候補を先に」のときは、見えそうな候補を前に出す
-      const rankKey = 0.85 * sc[k] + 0.15 * ramp(Math.log10(Math.max(1, area)), Math.log10(25), Math.log10(3000)) + (opt.sv ? SV_BONUS * vis : 0);
+      const rankKey = 0.85 * sc[k] + 0.15 * ramp(Math.log10(Math.max(1, area)), Math.log10(25), Math.log10(3000)) + (svMode === 'first' ? SV_BONUS * vis : 0);
       return { k, x, y, area, rankKey, vis: vis > 0 };
     });
     ranked.sort((a, b) => b.rankKey - a.rankKey);

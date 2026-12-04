@@ -3,7 +3,7 @@
  * - 地図タイル：保存してあればそれを使う。なければ取りにいき、最近見たものとして残す
  * 版を上げるときは SHELL の数字を変える。
  */
-const SHELL = 'rotou-shell-v5';
+const SHELL = 'rotou-shell-v6';
 const RUN = 'rotou-tiles-run';
 const RUN_MAX = 3000;
 const LIBS = [

@@ -5,7 +5,7 @@
  */
 'use strict';
 
-const VERSION = '1.4';
+const VERSION = '1.5';
 const PUBLIC_URL = 'https://z1170099-code.github.io/rotou-sagashi/';
 const GSI = 'https://cyberjapandata.gsi.go.jp/xyz';
 const GEO_TILES = 'https://gbank.gsj.jp/seamless/v2/api/1.2/tiles/{z}/{y}/{x}.png';
@@ -25,7 +25,8 @@ const ST_CODE = { new: 0, star: 1, hit: 2, covered: 3, miss: 4 };
 const ST_FROM = ['new', 'star', 'hit', 'covered', 'miss'];
 const REC_STATUS = { outcrop: '露頭あり', covered: '覆われていた', none: '露頭なし' };
 const REC_TO_CAND = { outcrop: 'hit', covered: 'covered', none: 'miss' };
-const DEF_OPT = { w: { cliff: 1, road: 0.85, stream: 0.8, sea: 0.9, steep: 0.6, town: 0.6 }, thr: 0.5, maxN: 40, minSep: 80, sv: true, v: 2 };
+const DEF_OPT = { w: { cliff: 1, road: 0.85, stream: 0.8, sea: 0.9, steep: 0.6, town: 0.6 }, thr: 0.5, maxN: 40, minSep: 80, sv: 'only', v: 3 };
+// sv：'only' ストリートビューで見られそうな所だけ候補にする／'first' 見られそうな所を先に並べる／'off' 区別しない
 const MAXPX = 1100;        // 1 辺のマス数の上限（5 m なら約 4.3 km、10 m なら約 8.6 km）
 const BUF_M = 300;         // 沢の計算のため、さがす範囲の外に取る余白
 const CHAN_AREA = 20000;   // 沢とみなす集水面積（m²）= 2 ha
@@ -160,7 +161,10 @@ function normOpt(o) {
   const w = Object.assign({}, DEF_OPT.w, o.w || {});
   // 1.2 のはじめの値（街なか 0.8）のまま保存されていたら、1.3 のはじめの値に直す。自分で変えた値はそのまま
   if ((o.v || 1) < 2 && w.town === 0.8) w.town = DEF_OPT.w.town;
-  return { w, thr: o.thr ?? DEF_OPT.thr, maxN: o.maxN ?? DEF_OPT.maxN, minSep: o.minSep ?? DEF_OPT.minSep, sv: o.sv ?? DEF_OPT.sv, v: DEF_OPT.v };
+  // 1.4 までの sv は true/false（先に並べるか）。1.5 から、ユーザーの希望（2026-12-04）で「見られそうな所だけ」をはじめの値にした
+  let sv = (o.v || 1) < 3 ? DEF_OPT.sv : o.sv;
+  if (!['only', 'first', 'off'].includes(sv)) sv = DEF_OPT.sv;
+  return { w, thr: o.thr ?? DEF_OPT.thr, maxN: o.maxN ?? DEF_OPT.maxN, minSep: o.minSep ?? DEF_OPT.minSep, sv, v: DEF_OPT.v };
 }
 const saveUI = debounce(() => LS.set('rotou.ui', UI), 300);
 const candById = (id) => (PLAN ? PLAN.cands.find((c) => c.id === id) : null);
@@ -798,7 +802,11 @@ async function runSearch(opt = {}) {
     await applyScore(sc, ctx, ibox, { info, rrimUrl });
     setProg(1, '');
     $('#prog').hidden = true;
-    if (!PLAN.cands.length) toast('この範囲では候補が見つかりませんでした。点数の基準を下げると出ることがあります', 5000);
+    if (!PLAN.cands.length) {
+      toast(UI.opt.sv === 'only'
+        ? 'ストリートビューで見られそうな所には候補がありませんでした。山の中も見るときは「細かい設定」の「ストリートビュー」を変えてください'
+        : 'この範囲では候補が見つかりませんでした。点数の基準を下げると出ることがあります', 7000);
+    }
   } catch (e) {
     console.error(e);
     setProg(null, 'うまくいきませんでした：' + (e.message || e));
@@ -959,7 +967,10 @@ function renderPlan() {
   if (I.areaKm2) parts.push(`範囲 約 ${I.areaKm2.toFixed(1)} km²`);
   if (PLAN.ctx) parts.push(PLAN.ctx.zA === 15 ? `約 ${PLAN.ctx.res.toFixed(1)} m マス（5 m 標高 ${Math.round((I.frac5 || 0) * 100)}%）` : `約 ${PLAN.ctx.res.toFixed(1)} m マス（10 m 標高）`);
   const nSv = PLAN.cands.filter((c) => c.svVis).length;
-  if (nSv) parts.push(`道から見える ${nSv} 件`);
+  // 「見られそうな所だけ」で計算した候補（前の計算から残したものは除く）がすべて道から見えるときだけ、そう書く
+  const svOnly = PLAN.opt && PLAN.opt.sv === 'only' && PLAN.cands.every((c) => c.kept || c.svVis);
+  if (svOnly) parts.push('ストリートビューで見られそうな所だけ');
+  else if (nSv) parts.push(`道から見える ${nSv} 件`);
   let html = parts.join('・');
   if (I.vecFail) html += `<br><span style="color:var(--warn)">地図データ ${I.vecFail} 枚が読めず、その部分は道路・崖記号を使っていません</span>`;
   if (!PLAN.ctx) html += `<br><span class="small">ほかの端末から受け取った候補です。色の地図を出すには </span><button class="btn" id="btnRecalc" style="min-height:30px;padding:3px 8px">この範囲で計算し直す</button>`;
@@ -1914,7 +1925,7 @@ function bindSlider(id, get, set, fmt = (v) => v) {
 }
 function syncOptUI() {
   for (const k of Object.keys(DEF_OPT.w)) { const el = $('#w_' + k); el.value = UI.opt.w[k]; el.dispatchEvent(new Event('input')); }
-  $('#o_sv').checked = !!UI.opt.sv;
+  $('#o_sv').value = UI.opt.sv;
   for (const k of ['thr', 'maxN', 'minSep']) { const el = $('#o_' + k); el.value = UI.opt[k]; el.dispatchEvent(new Event('input')); }
 }
 
@@ -1946,8 +1957,8 @@ function initUI() {
   bindSlider('o_thr', () => UI.opt.thr, (v) => { UI.opt.thr = v; saveUI(); }, (v) => v.toFixed(2));
   bindSlider('o_maxN', () => UI.opt.maxN, (v) => { UI.opt.maxN = v; saveUI(); });
   bindSlider('o_minSep', () => UI.opt.minSep, (v) => { UI.opt.minSep = v; saveUI(); });
-  $('#o_sv').checked = !!UI.opt.sv;
-  $('#o_sv').addEventListener('change', (e) => { UI.opt.sv = e.target.checked; saveUI(); });
+  $('#o_sv').value = UI.opt.sv;
+  $('#o_sv').addEventListener('change', (e) => { UI.opt.sv = e.target.value; saveUI(); });
   $('#candFilter').addEventListener('click', (e) => {
     const b = e.target.closest('[data-f]'); if (!b) return;
     CAND_FILTER = b.dataset.f;
