@@ -268,7 +268,36 @@ def run_pc(br, base, photo):
     gm = json.load(open(dl(pg, "#btnExpGeomap", "geomap.json"), encoding="utf-8"))
     check(S, "地質図メーカー用", gm["v"] == 1 and len(gm["points"]) == 2 and gm["points"][0]["sd"] == "N30E40SE" and set(gm["points"][0]) == {"no", "lat", "lon", "sd", "lith", "memo", "mode"})
     csv = open(dl(pg, "#btnExpCSV", "rec.csv"), encoding="utf-8-sig").read().splitlines()
-    check(S, "CSV", len(csv) >= 3 and csv[0].startswith("番号,結果,緯度"), csv[0])
+    check(S, "CSV", len(csv) >= 3 and csv[0].startswith("番号,結果,緯度") and csv[0].endswith(",場所"), csv[0])
+
+    # 場所ごとに分ける
+    try: pg.wait_for_function("window.__rotou.recs.length === 2 && window.__rotou.recs.every(r => r.place)", timeout=20000)
+    except Exception: pass
+    places = pg.evaluate("window.__rotou.recs.map(r => r.place || '')")
+    check(S, "記録に場所が自動で入る（地理院の住所）", all(p.startswith("松江市") for p in places), " / ".join(places))
+    lp = pg.evaluate("(async () => { const r = window.__rotou.recs[0]; delete r.place; await window.__rotou.fillPlaces(); return r.place || ''; })()")
+    check(S, "1.5 までの記録（場所なし）にも場所が入る", lp.startswith("松江市"), lp)
+    places = pg.evaluate("window.__rotou.recs.map(r => r.place)")
+    first = pg.evaluate("document.querySelector('#recList li.grp').dataset.place")
+    n0 = places.count(first)
+    pg.locator("#recList li.grp").first.locator("[data-ren]").click()
+    pg.wait_for_selector("#dlg[open] #dlgPlace"); pg.fill("#dlgPlace", "白鹿山ルート"); dlg_click(pg, "変える"); time.sleep(0.8)
+    places2 = pg.evaluate("window.__rotou.recs.map(r => r.place)")
+    check(S, "場所の名前をまとめて変える", n0 >= 1 and places2.count("白鹿山ルート") == n0, f"{first} → 白鹿山ルート（{n0} 件）")
+    r2id = pg.evaluate("window.__rotou.recs[1].id")
+    pg.click(f"#recList li[data-id='{r2id}']"); pg.wait_for_selector("#recEdit:not([hidden])")
+    pg.fill("#r_place", "法吉の崖"); time.sleep(0.8); pg.click("#btnRecBack"); time.sleep(0.3)
+    p1 = pg.evaluate("window.__rotou.recs[0].place")
+    ngrp = pg.locator("#recList li.grp").count()
+    pg.select_option("#recPlace", "p:" + p1); time.sleep(0.8)
+    nli = pg.locator("#recList li[data-id]").count(); nmk = pg.locator(".mk-rec").count()
+    fe = json.load(open(dl(pg, "#btnExpRecGJ", "rec_place.geojson"), encoding="utf-8"))["features"]
+    note = pg.inner_text("#expNote")
+    check(S, "場所を選ぶと、その場所の記録だけを地図と一覧に出して書き出す",
+          ngrp == 2 and nli == 1 and nmk == 1 and len(fe) == 1 and fe[0]["properties"]["place"] == p1 and p1 in note,
+          f"場所 {ngrp} つ・「{p1}」：一覧 {nli}・地図 {nmk}・GeoJSON {len(fe)}")
+    pg.select_option("#recPlace", "*"); time.sleep(0.5)
+    pg.screenshot(path=os.path.join(OUT, "pc_08_places.png"))
     bk = dl(pg, "#btnBackup", "backup.json")
     pg.click("#tabs button[data-tab=find]")
     ck = ET.parse(dl(pg, "#btnExpCandKML", "cand.kml")).getroot()
@@ -480,6 +509,9 @@ def run_sync(br, base, photo):
     except Exception: pass
     st = pb.evaluate("[location.hash, window.__rotou.recs[0].lith, (document.querySelector('#r_photos img') || {}).naturalWidth || 0]")
     check(S, "スマホは QR のリンクでつながり、PC の記録と写真が出る", st[0] == "" and st[1] == "流紋岩" and st[2] == 1600, str(st))
+    ok = wait_until(pb, lambda: any((r.get("place") or "").startswith("松江市") for r in gh.records()))
+    pl = [pb.evaluate("window.__rotou.recs[0].place || ''"), next((r.get("place") for r in gh.records() if r.get("lith") == "流紋岩"), "")]
+    check(S, "場所もクラウドで届く", ok and pl[0] == pl[1] and pl[0].startswith("松江市"), str(pl))
     pb.fill("#r_memo", "スマホで直した"); pb.wait_for_timeout(600)
     pb.click("#btnRecBack")
     pb.click("#btnRecCenter"); pb.wait_for_selector("#recEdit:not([hidden])")

@@ -15,6 +15,15 @@
 5. 現地では候補を選んで「ここまで案内（GPS）」。着いたら「ここで記録する」→ 結果・岩相・走向傾斜・写真・メモ
 6. 「記録」タブから書き出す：Google Earth（写真つき KMZ）、QGIS（GeoJSON）、地質図メーカー（.json を地質図メーカーの「ファイルを読み込む」で開く）、CSV。スマホ ⇄ PC の受け渡しは「まるごと保存」→「まるごと読み込み」
 7. 「クラウドに自動で保存」をつなぐと、記録と写真が GitHub の非公開リポジトリ（z1170099-code/rotou-records）に自動で送られ、つないだ端末すべてに全部の記録が出る（ファイルで移さなくてよい）。「全部を地図で見る」で記録がすべて入るように地図を合わせる
+8. 記録は場所ごとにまとまる（1.6 から）。一覧の見出しの「名前を変える」で調査地の名前にできる。「表示する場所」で選ぶと、地図・一覧・書き出し（まるごと保存は除く）がその場所の記録だけになる
+
+## 記録の場所（1.6）
+
+- 記録ごとに `place`（場所の名前）を持ち、一覧はこの名前でまとめる。新しい記録のある場所が上
+- はじめの名前は、一覧で場所を選んでいればその場所、1 km 以内に場所の決まった記録があればそれと同じ名前（同じ調査の続きとみなす。圏外でも決まる）、なければ国土地理院の住所（市区町村＋町名。「〇丁目」と「大字」は外して同じ町を 1 つにする）
+- `place` のない記録（1.5 までの記録、圏外で近くに記録がなかったもの）は、開いたときと電波が戻ったときに埋める。自動で入れるときは `upd` を変えない（ほかの端末で直した岩相・メモより優先しないように）。手で消した名前（''）は「場所なし」のまま
+- 見出しの「名前を変える」はその場所の記録を全部まとめて書きかえる。ほかの場所と同じ名前にすると 1 つにまとまる
+- 書き出しは選んだ場所だけ（ファイル名に場所の名前が入る）。KMZ は場所が 2 つ以上なら場所ごとのフォルダ、GeoJSON は `place`、CSV はいちばん右に「場所」の列
 
 ## クラウドに自動で保存（1.4）
 
@@ -72,7 +81,7 @@
 | `app.js` | 地図・タイルの読み込み・候補・記録・書き出し・QR・圏外用の保存 |
 | `analysis.js` | 計算（Web Worker）。傾斜・集水面積・距離・点数・候補 |
 | `sw.js` | 圏外でも開くための Service Worker。**直したら `SHELL` の数字を上げる** |
-| `tools/e2e_test.py` | 自動試験（Playwright＋Edge、73 項目。クラウドは GitHub のまねで試す）。`python tools/e2e_test.py 出力フォルダ` |
+| `tools/e2e_test.py` | 自動試験（Playwright＋Edge、78 項目。クラウドは GitHub のまねで試す）。`python tools/e2e_test.py 出力フォルダ` |
 | `tools/make_icons.py` | アイコンを作る |
 
 ## 直して公開し直す
@@ -88,12 +97,14 @@ GitHub Pages に 1〜2 分で反映される。スマホは一度開き直すと
 - 設定：localStorage `rotou.ui` の `opt`（w, thr, maxN, minSep, sv（1.5 から 'only' / 'first' / 'off'、1.4 までは true / false）, v（3））
 - 候補：localStorage `rotou.plan.v1`（`cands[]` の id, n, lat, lon, score, cues[7]（1.1 までは 6）, elev, slope, aspect, roadD, road, accD, svD, sv, svVis, hRoad, chanA, seaD, area, status, note）
 - QR の `#p=` は候補 1 件を配列にして後ろに足していく（16 accD、17 svD、18・19 sv の緯度・経度の差 ×1e5、20 svVis）。古い QR も読める
-- 記録：IndexedDB `rotou-sagashi` の `records`（id, no, lat, lon, acc, posSrc, time, upd（1.4 から。最後に直した時刻）, status, lith, sd, memo, candId, photos[]）と `photos`（id, recId, blob, time）
+- 記録：IndexedDB `rotou-sagashi` の `records`（id, no, lat, lon, acc, posSrc, time, upd（1.4 から。最後に直した時刻）, place（1.6 から。場所の名前）, status, lith, sd, memo, candId, photos[]）と `photos`（id, recId, blob, time）
 - クラウド：localStorage `rotou.sync`（repo, token, branch）、IndexedDB `kv` の `sync`（repo, shas, dirty, gone）
 - 色の地図：IndexedDB `kv` の `heat`・`rrim`
+- 市区町村の名前：IndexedDB `kv` の `muni`（地理院の muni.js を読んだもの）
+- 一覧で選んでいる場所：localStorage `rotou.ui` の `recPlace`（null はすべて）
 
 ## データの出典
 
-- 地理院タイル（標準地図・淡色地図・写真・陰影起伏図・傾斜量図・標高タイル DEM5A/5B/10B）、地理院ベクトルタイル（最適化ベクトルタイル）、地名検索 API：国土地理院
+- 地理院タイル（標準地図・淡色地図・写真・陰影起伏図・傾斜量図・標高タイル DEM5A/5B/10B）、地理院ベクトルタイル（最適化ベクトルタイル）、地名検索 API・逆ジオコーダー（緯度経度から住所）・市区町村コード（muni.js）：国土地理院
 - 20万分の1日本シームレス地質図 V2：産総研地質調査総合センター（CC BY 4.0）
 - 地図の表示：MapLibre GL JS 4.7.1、QR：qrcode-generator 1.4.4

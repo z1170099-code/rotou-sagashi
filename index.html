@@ -70,6 +70,10 @@ summary{cursor:pointer;font-weight:600;padding:4px 0}
 .sl input{width:100%}
 .selrow{display:grid;grid-template-columns:7.5em 1fr;align-items:center;gap:6px;margin:6px 0;font-size:14px}
 .selrow select{min-width:0;font:inherit;padding:6px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:inherit}
+ol.list li.grp{align-items:center;background:var(--bg2);margin-top:10px;padding:6px 8px;border-bottom:0}
+ol.list li.grp:first-child{margin-top:0}
+ol.list li.grp b{flex:1;min-width:0;overflow-wrap:anywhere}
+.btn.mini{min-height:28px;padding:2px 9px;font-size:12px}
 .sl output{text-align:right;font-variant-numeric:tabular-nums;color:var(--muted)}
 #sum{margin:10px 0 4px;font-size:14px}
 .chips{display:flex;flex-wrap:wrap;gap:5px;margin:6px 0}
@@ -232,8 +236,10 @@ dialog::backdrop{background:rgba(0,0,0,.35)}
         </div>
         <p id="syncLine" class="small sync"></p>
         <div class="recHead"><h3>記録の一覧</h3><button class="btn" id="btnRecFit" hidden>全部を地図で見る</button></div>
+        <label class="selrow" id="recPlaceRow" hidden><span>表示する場所</span><select id="recPlace"></select></label>
         <ol class="list" id="recList"></ol>
         <h3>書き出す</h3>
+        <p class="small" id="expNote" hidden></p>
         <div class="row">
           <button class="btn" id="btnExpKMZ">Google Earth 用（写真つき KMZ）</button>
           <button class="btn" id="btnExpRecGJ">QGIS 用（GeoJSON）</button>
@@ -279,6 +285,8 @@ dialog::backdrop{background:rgba(0,0,0,.35)}
       <div id="recEdit" hidden>
         <button class="back" id="btnRecBack">‹ 記録の一覧へ</button>
         <div class="field"><label for="r_no">番号</label><input type="text" id="r_no" autocomplete="off"></div>
+        <div class="field"><label for="r_place">場所（一覧をまとめる名前）</label><input type="text" id="r_place" list="placeList" autocomplete="off" placeholder="例：白鹿山ルート"></div>
+        <datalist id="placeList"></datalist>
         <div class="field"><label>見た結果</label>
           <div class="seg" id="r_status">
             <button data-v="outcrop">露頭あり</button>
@@ -348,6 +356,7 @@ dialog::backdrop{background:rgba(0,0,0,.35)}
         <li>出かける前に「地図」タブで圏外用の地図を保存する</li>
         <li>現地では候補をタップすると、距離と方角が画面の上に出る。着いたら「ここで記録する」</li>
         <li>「記録」タブの「クラウドに自動で保存」をつないでおくと、スマホの記録が PC にもそのまま出る</li>
+        <li>記録は場所ごとにまとまる。名前ははじめ町名（1 km 以内に記録があればそれと同じ）で、「名前を変える」で調査地の名前にできる</li>
         <li>記録は Google Earth（KMZ）、QGIS（GeoJSON）、地質図メーカーへ書き出せる</li>
       </ol>
       <h3>点数のつけ方</h3>

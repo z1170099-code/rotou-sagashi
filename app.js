@@ -5,7 +5,7 @@
  */
 'use strict';
 
-const VERSION = '1.5';
+const VERSION = '1.6';
 const PUBLIC_URL = 'https://z1170099-code.github.io/rotou-sagashi/';
 const GSI = 'https://cyberjapandata.gsi.go.jp/xyz';
 const GEO_TILES = 'https://gbank.gsj.jp/seamless/v2/api/1.2/tiles/{z}/{y}/{x}.png';
@@ -154,7 +154,7 @@ let NAV_OFF = false;
 let CAND_FILTER = 'all';
 let BUSY = false;
 const candMarkers = new Map(), recMarkers = new Map();
-const UI = Object.assign({ base: 'std', heat: true, rrim: false, geo: false, geoOp: 0.55, three: false, ex: 1.5, view: null, opt: null }, LS.get('rotou.ui', {}));
+const UI = Object.assign({ base: 'std', heat: true, rrim: false, geo: false, geoOp: 0.55, three: false, ex: 1.5, view: null, opt: null, recPlace: null }, LS.get('rotou.ui', {}));
 UI.opt = normOpt(UI.opt);
 function normOpt(o) {
   o = o || {};
@@ -1127,8 +1127,13 @@ async function newRecord(pos) {
     id: uid('r'), no: nextRecNo(), lat: r6(pos.lat), lon: r6(pos.lon), acc: pos.acc != null ? Math.round(pos.acc) : null, posSrc: pos.src,
     time: Date.now(), status: 'outcrop', lith: '', sd: '', memo: '', candId: pos.candId || null, photos: [],
   };
+  // 一覧で場所を選んでいるときはその場所に足す（選んだまま記録して一覧から消えると分かりにくいので）。
+  // そうでなければ、近くに場所の決まった記録があれば同じ場所（圏外でも決まる）。なければあとで地理院の住所を入れる
+  const np = UI.recPlace || nearPlace(r);
+  if (np != null) r.place = np;
   RECS.push(r);
   await saveRec(r);
+  if (r.place === undefined) fillPlaces();
   if (r.candId) setCandStatus(r.candId, 'hit');
   renderRecs();
   openRec(r.id);
@@ -1154,8 +1159,14 @@ async function recordAtCand(c) {
 function renderRecs() {
   for (const m of recMarkers.values()) m.remove();
   recMarkers.clear();
-  $('#btnRecFit').hidden = RECS.length < 1;
+  const groups = placeGroups();
+  if (UI.recPlace != null && (!groups.has(UI.recPlace) || groups.size < 2)) { UI.recPlace = null; saveUI(); }
+  const shown = shownRecs();
+  $('#btnRecFit').hidden = !shown.length;
+  $('#btnRecFit').textContent = UI.recPlace == null ? '全部を地図で見る' : 'この場所を地図で見る';
+  renderPlaceUI(groups, shown);
   for (const r of RECS) {
+    if (!shown.includes(r) && r !== CUR_REC) continue;
     const el = document.createElement('div');
     el.className = 'mk-rec ' + (r.status === 'outcrop' ? '' : r.status) + (SEL && SEL.type === 'rec' && SEL.id === r.id ? ' sel' : '');
     el.textContent = r.no.length <= 3 ? r.no : r.no.slice(0, 3);
@@ -1168,12 +1179,131 @@ function renderRecs() {
   const bd = $('#bdRec'); bd.hidden = !RECS.length; bd.textContent = RECS.length;
   const list = $('#recList');
   if (!RECS.length) { list.innerHTML = '<li style="cursor:default"><span class="small">まだ記録はありません。</span></li>'; return; }
-  list.innerHTML = [...RECS].reverse().map((r) => `<li data-id="${r.id}" class="${SEL && SEL.id === r.id ? 'sel' : ''}">
+  list.innerHTML = [...groups].filter(([k]) => UI.recPlace == null || k === UI.recPlace).map(([k, rs]) => `<li class="grp" data-place="${esc(k)}" title="この場所の記録を地図で見る">
+    <b>${esc(k || NO_PLACE)}</b><span class="small">${rs.length} 件</span><button class="btn mini" data-ren>${k ? '名前を変える' : '名前をつける'}</button></li>`
+    + rs.map(recLi).join('')).join('');
+  loadThumbs(list);
+}
+function recLi(r) {
+  return `<li data-id="${r.id}" class="${SEL && SEL.id === r.id ? 'sel' : ''}">
     ${r.photos.length ? `<img class="thumb" data-photo="${r.photos[0]}" alt="">` : `<span class="rmark">${esc(r.no.slice(0, 3))}</span>`}
     <div class="li-main"><b>${esc(r.no)}</b> <span class="tag ${r.status === 'outcrop' ? 'hit' : r.status === 'none' ? 'miss' : 'covered'}">${REC_STATUS[r.status]}</span>
     <small>${esc([r.lith, r.sd].filter(Boolean).join('　') || '岩相・走向傾斜はまだ')}</small>
-    <small>${timeText(r.time)}${r.photos.length ? `・写真 ${r.photos.length} 枚` : ''}${r.memo ? '・' + esc(r.memo.slice(0, 24)) : ''}</small></div></li>`).join('');
-  loadThumbs(list);
+    <small>${timeText(r.time)}${r.photos.length ? `・写真 ${r.photos.length} 枚` : ''}${r.memo ? '・' + esc(r.memo.slice(0, 24)) : ''}</small></div></li>`;
+}
+
+/* ---------- 記録の場所 ----------
+   記録ごとに r.place（場所の名前）を持ち、一覧はこの名前でまとめる。はじめの名前は、
+   1 km 以内に場所の決まった記録があればその名前（同じ調査の続き。圏外でも決まる）、なければ国土地理院の住所（市区町村＋町名）。
+   r.place がない記録（1.5 までの記録や、圏外で近くに記録がなかったもの）は、電波があるときに埋める。
+   手で消した名前（''）は「場所なし」のまま埋めない */
+const PLACE_NEAR = 1000;
+const NO_PLACE = '場所なし';
+const placeOf = (r) => String(r.place ?? '').trim();
+function placeGroups() {
+  // 新しい記録のある場所を上に。場所の中も新しい順
+  const g = new Map();
+  for (const r of [...RECS].reverse()) { const k = placeOf(r); if (!g.has(k)) g.set(k, []); g.get(k).push(r); }
+  return g;
+}
+const shownRecs = () => (UI.recPlace == null ? RECS : RECS.filter((r) => placeOf(r) === UI.recPlace));
+function renderPlaceUI(groups, shown) {
+  $('#recPlaceRow').hidden = groups.size < 2;
+  const sel = $('#recPlace');
+  sel.innerHTML = `<option value="*">すべての場所（${RECS.length} 件）</option>`
+    + [...groups].map(([k, rs]) => `<option value="p:${esc(k)}">${esc(k || NO_PLACE)}（${rs.length} 件）</option>`).join('');
+  sel.value = UI.recPlace == null ? '*' : 'p:' + UI.recPlace;
+  $('#placeList').innerHTML = [...groups.keys()].filter(Boolean).map((k) => `<option value="${esc(k)}">`).join('');
+  const note = $('#expNote');
+  note.hidden = UI.recPlace == null;
+  note.textContent = note.hidden ? '' : `「${UI.recPlace || NO_PLACE}」の ${shown.length} 件だけを書き出します（まるごと保存は全部）。`;
+}
+function choosePlace(k) {
+  UI.recPlace = k; saveUI();
+  renderRecs();
+  if (k != null) fitRecs();
+}
+function nearPlace(r) {
+  let best = null, bd = PLACE_NEAR;
+  for (const o of RECS) {
+    if (o === r || !placeOf(o)) continue;
+    const d = distM(o, r);
+    if (d < bd) { bd = d; best = o; }
+  }
+  return best ? placeOf(best) : null;
+}
+let MUNI = null;
+async function muniName(cd) {
+  if (!MUNI) {
+    try { MUNI = await IDB.get('kv', 'muni'); } catch { /* なければ取りにいく */ }
+    if (!MUNI) {
+      const t = await (await fetch('https://maps.gsi.go.jp/js/muni.js')).text();
+      const m = {};
+      for (const x of t.matchAll(/MUNI_ARRAY\["(\d+)"\]\s*=\s*'[^,']*,[^,']*,\d+,([^']*)'/g)) m[x[1]] = x[2].replace(/[\s　]+/g, '');
+      if (!Object.keys(m).length) throw new Error('市区町村の名前を読めません');
+      MUNI = m;
+      try { await IDB.put('kv', MUNI, 'muni'); } catch { /* 次にまた取る */ }
+    }
+  }
+  return MUNI[String(+cd)] || '';
+}
+const addrCache = new Map();
+// 国土地理院の逆ジオコーダー：緯度経度 → 市区町村コード＋町名。海の上などは ''。電波がないときは投げる
+async function addressOf(lat, lon) {
+  const k = lat.toFixed(4) + ',' + lon.toFixed(4);
+  if (addrCache.has(k)) return addrCache.get(k);
+  const ctl = new AbortController();
+  const tm = setTimeout(() => ctl.abort(), 8000);
+  try {
+    const js = await (await fetch(`https://mreversegeocoder.gsi.go.jp/reverse-geocoder/LonLatToAddress?lat=${lat}&lon=${lon}`, { signal: ctl.signal })).json();
+    const res = js && js.results;
+    let s = '';
+    if (res && res.muniCd) {
+      // 「西新宿二丁目」は「西新宿」、「大字法吉」は「法吉」にして、同じ町を 1 つにまとめる
+      const town = String(res.lv01Nm || '').replace(/^大字/, '').replace(/[一二三四五六七八九十〇\d０-９]+丁目$/, '').replace(/^[－\-]$/, '');
+      s = [await muniName(res.muniCd), town].filter(Boolean).join(' ');
+    }
+    addrCache.set(k, s);
+    return s;
+  } finally { clearTimeout(tm); }
+}
+let placeBusy = null;
+function fillPlaces() {
+  if (!placeBusy) placeBusy = fillPlacesRun().finally(() => { placeBusy = null; });
+  return placeBusy;
+}
+async function fillPlacesRun() {
+  let changed = false;
+  for (const r of [...RECS].sort((a, b) => a.time - b.time)) {
+    if (r.place !== undefined) continue;
+    let p = nearPlace(r);
+    if (p == null) {
+      if (!navigator.onLine) break;
+      try { p = await addressOf(r.lat, r.lon); } catch { break; }   // 電波が弱いときは次の機会に
+    }
+    if (r.place !== undefined || recById(r.id) !== r) continue;   // 待っている間に手で入れた・消した
+    // upd は変えない：ほかの端末で直した中身（岩相・メモなど）より、自動で入れた名前を優先しないように
+    r.place = p;
+    try { await IDB.put('records', r); } catch { /* 表示はできる */ }
+    await markDirty([r.id]);
+    changed = true;
+  }
+  if (changed) { renderRecs(); if (CUR_REC) fillRecForm(CUR_REC); }
+}
+async function renamePlace(k) {
+  const rs = RECS.filter((r) => placeOf(r) === k);
+  if (!rs.length) return;
+  const others = [...new Set(RECS.map(placeOf).filter((p) => p && p !== k))].map((p) => `<option value="${esc(p)}">`).join('');
+  const ok = await dlg(`<p>${k ? `「${esc(k)}」の` : '場所の決まっていない'}記録 ${rs.length} 件の場所の名前を${k ? '変えます' : 'つけます'}。ほかの場所と同じ名前にすると、1 つにまとまります。</p>
+    <input type="text" id="dlgPlace" list="dlgPlaceList" value="${esc(k)}" autocomplete="off" autofocus style="width:100%;box-sizing:border-box;padding:8px;font-size:16px">
+    <datalist id="dlgPlaceList">${others}</datalist>`, [['やめる', false], ['変える', true, 'primary']]);
+  if (ok !== true) return;
+  const name = $('#dlgPlace').value.trim();
+  if (name === k) return;
+  for (const r of rs) { r.place = name; await saveRec(r); }
+  if (UI.recPlace === k) { UI.recPlace = name; saveUI(); }
+  renderRecs();
+  toast(`${rs.length} 件を「${name || NO_PLACE}」にしました`);
 }
 const thumbURLs = new Map();
 async function photoURL(id) {
@@ -1200,7 +1330,7 @@ function openRec(id) {
 }
 function fillRecForm(r) {
   // 入力中の欄は書きかえない（ほかの端末の変更が届いたときに、打っている文字が消えないように）
-  for (const [id, k] of [['r_no', 'no'], ['r_lith', 'lith'], ['r_sd', 'sd'], ['r_memo', 'memo']]) {
+  for (const [id, k] of [['r_no', 'no'], ['r_place', 'place'], ['r_lith', 'lith'], ['r_sd', 'sd'], ['r_memo', 'memo']]) {
     const el = $('#' + id);
     if (document.activeElement !== el) el.value = r[k] ?? '';
   }
@@ -1265,11 +1395,12 @@ async function delRec(r) {
   closeRec();
 }
 function fitRecs() {
-  if (!RECS.length) { toast('記録がありません'); return; }
+  const rs = shownRecs();
+  if (!rs.length) { toast('記録がありません'); return; }
   if (isMobile()) setSheet('min');
-  if (RECS.length === 1) { flyTo(RECS[0].lat, RECS[0].lon, 16); return; }
+  if (rs.length === 1) { flyTo(rs[0].lat, rs[0].lon, 16); return; }
   const b = new maplibregl.LngLatBounds();
-  for (const r of RECS) b.extend([r.lon, r.lat]);
+  for (const r of rs) b.extend([r.lon, r.lat]);
   const pad = isMobile() ? { top: 70, bottom: 90, left: 40, right: 40 } : 70;
   setTimeout(() => map.fitBounds(b, { padding: pad, maxZoom: 16, duration: 800 }), isMobile() ? 280 : 0);
 }
@@ -1420,6 +1551,7 @@ async function syncNow() {
       RECS.sort((a, b) => a.time - b.time);
       renderRecs();
       if (CUR_REC) fillRecForm(CUR_REC);
+      fillPlaces();
     }
     renderSync();
     if (SYNC.again && SYNC.cfg) { SYNC.again = false; setTimeout(syncNow, 1200); }
@@ -1592,10 +1724,17 @@ function buildKML(cands, recs, photoPath) {
   }
   if (recs.length) {
     parts.push('<Folder><name>現地の記録</name>');
-    for (const r of recs) {
-      const imgs = (photoPath ? r.photos.map((p, i) => photoPath(r, p, i)).filter(Boolean) : []).map((src) => `<br><img src="${src}" width="420">`).join('');
-      const html = `<b>${esc(REC_STATUS[r.status])}</b><br>岩相：${esc(r.lith || '—')}<br>走向・傾斜：${esc(r.sd || '—')}<br>${esc(r.memo || '').replace(/\n/g, '<br>')}<br><small>${new Date(r.time).toLocaleString('ja-JP')}${r.acc != null ? `・位置の精度 ±${r.acc} m` : ''}</small>${imgs}`;
-      parts.push(`<Placemark><name>${esc(r.no)}</name><styleUrl>#${r.status === 'outcrop' ? 'r_out' : 'r_other'}</styleUrl><description>${cdata(html)}</description><Point><coordinates>${r.lon},${r.lat},0</coordinates></Point></Placemark>`);
+    const byPlace = new Map();
+    for (const r of recs) { const k = placeOf(r) || NO_PLACE; if (!byPlace.has(k)) byPlace.set(k, []); byPlace.get(k).push(r); }
+    const sub = byPlace.size > 1;   // 場所が 2 つ以上なら、場所ごとのフォルダに分ける
+    for (const [k, rs] of byPlace) {
+      if (sub) parts.push(`<Folder><name>${esc(k)}</name>`);
+      for (const r of rs) {
+        const imgs = (photoPath ? r.photos.map((p, i) => photoPath(r, p, i)).filter(Boolean) : []).map((src) => `<br><img src="${src}" width="420">`).join('');
+        const html = `<b>${esc(REC_STATUS[r.status])}</b><br>場所：${esc(placeOf(r) || '—')}<br>岩相：${esc(r.lith || '—')}<br>走向・傾斜：${esc(r.sd || '—')}<br>${esc(r.memo || '').replace(/\n/g, '<br>')}<br><small>${new Date(r.time).toLocaleString('ja-JP')}${r.acc != null ? `・位置の精度 ±${r.acc} m` : ''}</small>${imgs}`;
+        parts.push(`<Placemark><name>${esc(r.no)}</name><styleUrl>#${r.status === 'outcrop' ? 'r_out' : 'r_other'}</styleUrl><description>${cdata(html)}</description><Point><coordinates>${r.lon},${r.lat},0</coordinates></Point></Placemark>`);
+      }
+      if (sub) parts.push('</Folder>');
     }
     parts.push('</Folder>');
   }
@@ -1633,10 +1772,12 @@ function makeZip(files) {
   e.setUint32(12, cdSize, true); e.setUint32(16, off, true);
   return new Blob([...chunks, ...central, new Uint8Array(e.buffer)], { type: 'application/vnd.google-earth.kmz' });
 }
+const placeTag = () => (UI.recPlace == null ? '' : '_' + (UI.recPlace || NO_PLACE).replace(/[\\/:*?"<>|\s]+/g, '_'));
 async function exportKMZ() {
-  if (!RECS.length && !(PLAN && PLAN.cands.length)) { toast('書き出すものがありません'); return; }
+  const recs = shownRecs();
+  if (!recs.length && !(PLAN && PLAN.cands.length)) { toast('書き出すものがありません'); return; }
   const files = [], names = new Map();
-  for (const r of RECS) {
+  for (const r of recs) {
     for (let i = 0; i < r.photos.length; i++) {
       const p = await getPhoto(r.photos[i]);
       if (!p) continue;
@@ -1645,9 +1786,9 @@ async function exportKMZ() {
       names.set(r.photos[i], nm);
     }
   }
-  const kml = buildKML(PLAN ? PLAN.cands : [], RECS, (r, p) => names.get(p));
+  const kml = buildKML(PLAN ? PLAN.cands : [], recs, (r, p) => names.get(p));
   files.unshift({ name: 'doc.kml', data: new TextEncoder().encode(kml) });
-  await deliver(`露頭さがし_${ymd()}.kmz`, makeZip(files));
+  await deliver(`露頭さがし${placeTag()}_${ymd()}.kmz`, makeZip(files));
 }
 function exportCandKML() {
   if (!PLAN || !PLAN.cands.length) { toast('候補がありません'); return; }
@@ -1664,29 +1805,32 @@ function exportCandGJ() {
   deliver(`露頭候補_${ymd()}.geojson`, new Blob([JSON.stringify(Object.assign({ name: '露頭候補' }, candGeoJSON()), null, 1)], { type: 'application/geo+json' }));
 }
 function exportRecGJ() {
-  if (!RECS.length) { toast('記録がありません'); return; }
-  const fc = Object.assign({ name: '露頭の記録' }, FC(RECS.map((r) => ({
+  const recs = shownRecs();
+  if (!recs.length) { toast('記録がありません'); return; }
+  const fc = Object.assign({ name: '露頭の記録' }, FC(recs.map((r) => ({
     type: 'Feature', geometry: { type: 'Point', coordinates: [r.lon, r.lat] },
-    properties: { no: r.no, status: REC_STATUS[r.status], lith: r.lith, strike_dip: r.sd, memo: r.memo, time: new Date(r.time).toISOString(), acc_m: r.acc, photos: r.photos.length, cand: r.candId ? (candById(r.candId) || {}).n ?? '' : '' },
+    properties: { no: r.no, place: placeOf(r), status: REC_STATUS[r.status], lith: r.lith, strike_dip: r.sd, memo: r.memo, time: new Date(r.time).toISOString(), acc_m: r.acc, photos: r.photos.length, cand: r.candId ? (candById(r.candId) || {}).n ?? '' : '' },
   }))));
-  deliver(`露頭の記録_${ymd()}.geojson`, new Blob([JSON.stringify(fc, null, 1)], { type: 'application/geo+json' }));
+  deliver(`露頭の記録${placeTag()}_${ymd()}.geojson`, new Blob([JSON.stringify(fc, null, 1)], { type: 'application/geo+json' }));
 }
 function exportGeomap() {
-  const pts = RECS.filter((r) => r.status === 'outcrop');
+  const pts = shownRecs().filter((r) => r.status === 'outcrop');
   if (!pts.length) { toast('「露頭あり」の記録がありません'); return; }
   const out = {
-    v: 1, title: `露頭さがしの記録（${ymd()}）`,
+    v: 1, title: `露頭さがしの記録${UI.recPlace ? ' ' + UI.recPlace : ''}（${ymd()}）`,
     points: pts.map((r) => ({ no: r.no, lat: r.lat.toFixed(6), lon: r.lon.toFixed(6), sd: r.sd || '', lith: r.lith || '', memo: r.memo || '', mode: 'auto' })),
     settings: {}, lithColors: {},
   };
-  deliver(`露頭さがし_地質図メーカー用_${ymd()}.json`, new Blob([JSON.stringify(out, null, 1)], { type: 'application/json' }));
+  deliver(`露頭さがし_地質図メーカー用${placeTag()}_${ymd()}.json`, new Blob([JSON.stringify(out, null, 1)], { type: 'application/json' }));
 }
 function exportCSV() {
-  if (!RECS.length) { toast('記録がありません'); return; }
+  const recs = shownRecs();
+  if (!recs.length) { toast('記録がありません'); return; }
   const q = (v) => { const s = String(v ?? ''); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
-  const rows = [['番号', '結果', '緯度', '経度', '精度m', '岩相', '走向傾斜', 'メモ', '写真枚数', '日時', '候補番号']];
-  for (const r of RECS) rows.push([r.no, REC_STATUS[r.status], r.lat, r.lon, r.acc ?? '', r.lith, r.sd, r.memo, r.photos.length, new Date(r.time).toLocaleString('ja-JP'), r.candId ? (candById(r.candId) || {}).n ?? '' : '']);
-  deliver(`露頭の記録_${ymd()}.csv`, new Blob(['﻿' + rows.map((r) => r.map(q).join(',')).join('\r\n')], { type: 'text/csv' }));
+  // 場所の列は 1.6 で足した。前からの列の並びは変えない
+  const rows = [['番号', '結果', '緯度', '経度', '精度m', '岩相', '走向傾斜', 'メモ', '写真枚数', '日時', '候補番号', '場所']];
+  for (const r of recs) rows.push([r.no, REC_STATUS[r.status], r.lat, r.lon, r.acc ?? '', r.lith, r.sd, r.memo, r.photos.length, new Date(r.time).toLocaleString('ja-JP'), r.candId ? (candById(r.candId) || {}).n ?? '' : '', placeOf(r)]);
+  deliver(`露頭の記録${placeTag()}_${ymd()}.csv`, new Blob(['﻿' + rows.map((r) => r.map(q).join(',')).join('\r\n')], { type: 'text/csv' }));
 }
 const blobToDataURL = (b) => new Promise((res, rej) => { const f = new FileReader(); f.onload = () => res(f.result); f.onerror = () => rej(f.error); f.readAsDataURL(b); });
 async function exportBackup() {
@@ -1988,10 +2132,16 @@ function initUI() {
     const ll = map.unproject([el.clientWidth / 2, y]);
     newRecord({ lat: ll.lat, lon: ll.lng, acc: null, src: 'center' });
   });
-  $('#recList').addEventListener('click', (e) => { const li = e.target.closest('li[data-id]'); if (li) openRec(li.dataset.id); });
+  $('#recList').addEventListener('click', (e) => {
+    const g = e.target.closest('li.grp');
+    if (g) { if (e.target.closest('[data-ren]')) renamePlace(g.dataset.place); else choosePlace(g.dataset.place); return; }
+    const li = e.target.closest('li[data-id]'); if (li) openRec(li.dataset.id);
+  });
+  $('#recPlace').addEventListener('change', (e) => { const v = e.target.value; choosePlace(v === '*' ? null : v.slice(2)); });
+  addEventListener('online', () => fillPlaces());
   $('#btnRecBack').addEventListener('click', closeRec);
   const field = (id, key) => $('#' + id).addEventListener('input', () => { if (!CUR_REC) return; CUR_REC[key] = $('#' + id).value; saveRecSoon(CUR_REC); });
-  field('r_no', 'no'); field('r_lith', 'lith'); field('r_sd', 'sd'); field('r_memo', 'memo');
+  field('r_no', 'no'); field('r_place', 'place'); field('r_lith', 'lith'); field('r_sd', 'sd'); field('r_memo', 'memo');
   $('#r_status').addEventListener('click', (e) => {
     const b = e.target.closest('button[data-v]'); if (!b || !CUR_REC) return;
     CUR_REC.status = b.dataset.v;
@@ -2059,7 +2209,8 @@ function init() {
     await restorePlan();
     await loadRecs();
     await handleHash();
-    syncNow();
+    // クラウドの記録を先に受け取ってから、場所のない記録を埋める（ほかの端末で入れた名前を使えるように）
+    Promise.resolve(syncNow()).catch(() => {}).then(() => fillPlaces());
     window.__rotouReady = true;
   });
   addEventListener('hashchange', handleHash);
@@ -2069,6 +2220,6 @@ function init() {
 window.__rotou = {
   get plan() { return PLAN; }, get recs() { return RECS; }, get ui() { return UI; }, get map() { return map; },
   runSearch, rescore, packPlan, unpackPlan, showQR, viewBox, selectCand, buildKML,
-  get sync() { return SYNC; }, syncNow,
+  get sync() { return SYNC; }, syncNow, fillPlaces, addressOf,
 };
 init();
