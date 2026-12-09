@@ -5,7 +5,7 @@
  */
 'use strict';
 
-const VERSION = '1.6';
+const VERSION = '1.7';
 const PUBLIC_URL = 'https://z1170099-code.github.io/rotou-sagashi/';
 const GSI = 'https://cyberjapandata.gsi.go.jp/xyz';
 const GEO_TILES = 'https://gbank.gsj.jp/seamless/v2/api/1.2/tiles/{z}/{y}/{x}.png';
@@ -25,7 +25,7 @@ const ST_CODE = { new: 0, star: 1, hit: 2, covered: 3, miss: 4 };
 const ST_FROM = ['new', 'star', 'hit', 'covered', 'miss'];
 const REC_STATUS = { outcrop: '露頭あり', covered: '覆われていた', none: '露頭なし' };
 const REC_TO_CAND = { outcrop: 'hit', covered: 'covered', none: 'miss' };
-const DEF_OPT = { w: { cliff: 1, road: 0.85, stream: 0.8, sea: 0.9, steep: 0.6, town: 0.6 }, thr: 0.5, maxN: 40, minSep: 80, sv: 'only', v: 3 };
+const DEF_OPT = { w: { cliff: 1, road: 0.85, stream: 0.8, sea: 0.9, steep: 0.6, town: 0.6, geo: 0.3 }, thr: 0.5, maxN: 40, minSep: 80, sv: 'only', v: 3 };
 // sv：'only' ストリートビューで見られそうな所だけ候補にする／'first' 見られそうな所を先に並べる／'off' 区別しない
 const MAXPX = 1100;        // 1 辺のマス数の上限（5 m なら約 4.3 km、10 m なら約 8.6 km）
 const BUF_M = 300;         // 沢の計算のため、さがす範囲の外に取る余白
@@ -703,6 +703,88 @@ function raster(W, H, lines, paint, close) {
   return m;
 }
 
+/* ---- 産総研 シームレス地質図（地質の硬さ） ----
+   地質だけの絵（layer=g。境界線や記号は入らない）の色を、その範囲の凡例（legend.json?box=）の色と照らして、マスごとに地質を決める。
+   凡例 2416 種類の色はすべてちがうので、色から地質が 1 つに決まる。z13 の絵は 1 画素およそ 16 m（20 万分の 1 の地図には十分） */
+const GEO_API = 'https://gbank.gsj.jp/seamless/v2/api/1.2';
+const GEO_Z = 13;
+let GEO_UNITS = [];   // いま計算している範囲の凡例（候補の地質の名前に使う）
+// 地質の硬さ：1 硬い岩、0.6 中くらい、0.2 軟らかい地層。急な斜面が吹付けなしで岩のまま立つかの目安。
+// 2026-12-08 に松江のストリートビュー確認 79 件を地質図で引くと、デイサイト・流紋岩（中新世の溶岩・火砕岩）で 29 件中 9 件、
+// 中新世の堆積岩と谷底平野堆積物で 50 件中 4 件に岩が見えた。ほかの区分は地質学の一般的な目安で決めた
+function hardOf(u) {
+  const g = u.group_ja || '', a = u.formationAge_ja || '', l = u.lithology_ja || '';
+  const q = a.includes('第四紀');
+  if (/超苦鉄質|蛇紋/.test(l)) return 0.6;   // 蛇紋岩は割れやすく崩れやすい
+  if (g === '変成岩') return 1;
+  if (g === '付加体') return /混在岩|多色泥岩/.test(l) ? 0.6 : 1;
+  if (g === '火成岩') {
+    if (/岩屑なだれ|扇状地|大規模火砕流/.test(l)) return q ? 0.2 : 0.6;   // 第四紀の火砕流（シラスなど）は固まっていない
+    return 1;   // 溶岩・火砕岩、貫入岩、深成岩
+  }
+  if (g === '堆積岩') {
+    if (q) return /石灰岩/.test(l) ? 0.6 : 0.2;   // 段丘・扇状地・沖積層など
+    if (/古生代|中生代/.test(a)) return 1;
+    return 0.6;   // 古第三紀・新第三紀の堆積岩
+  }
+  return 0.6;
+}
+const hardText = (h) => (h == null ? '' : h >= 0.9 ? '硬い岩' : h >= 0.5 ? '中くらいの硬さ' : '軟らかい地層');
+async function loadGeology(g) {
+  const { zA, gx0, gy0, W, H } = g;
+  const box = { w: x2lon(gx0, zA), e: x2lon(gx0 + W, zA), n: y2lat(gy0, zA), s: y2lat(gy0 + H, zA) };
+  const r = await fetchRetry(`${GEO_API}/legend.json?box=${box.s.toFixed(5)},${box.w.toFixed(5)},${box.n.toFixed(5)},${box.e.toFixed(5)}`);
+  if (!r.ok) throw new Error(`地質図の凡例を読めません（${r.status}）`);
+  const units = await r.json();
+  if (!Array.isArray(units) || !units.length) throw new Error('この範囲に地質図がありません');
+  const f = 2 ** (zA - GEO_Z);
+  const px0 = Math.floor(gx0 / f), py0 = Math.floor(gy0 / f);
+  const px1 = Math.ceil((gx0 + W) / f), py1 = Math.ceil((gy0 + H) / f);
+  const MW = px1 - px0, MH = py1 - py0;
+  const cv = mkCanvas(MW, MH);
+  const ctx = cv.getContext('2d', { willReadFrequently: true });
+  const tiles = [];
+  for (let ty = Math.floor(py0 / 256); ty <= Math.floor((py1 - 1) / 256); ty++) for (let tx = Math.floor(px0 / 256); tx <= Math.floor((px1 - 1) / 256); tx++) tiles.push({ x: tx, y: ty });
+  let nOk = 0;
+  await pool(tiles, 4, async (t) => {
+    try {
+      const rr = await fetchRetry(`${GEO_API}/tiles/${GEO_Z}/${t.y}/${t.x}.png?layer=g`);
+      if (!rr.ok) return;
+      // 色を変えずに読む（色で地質を決めるので）
+      const bmp = await createImageBitmap(await rr.blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+      ctx.drawImage(bmp, t.x * 256 - px0, t.y * 256 - py0);
+      if (bmp.close) bmp.close();
+      nOk++;
+    } catch { /* 読めない絵の所は「分からない」のまま */ }
+  });
+  if (!nOk) throw new Error('地質図の絵を読めません');
+  const px = ctx.getImageData(0, 0, MW, MH).data;
+  const byColor = new Map();
+  const look = (r0, g0, b0) => {
+    const k = (r0 << 16) | (g0 << 8) | b0;
+    let v = byColor.get(k);
+    if (v === undefined) {
+      // ふつうは色がぴったり合う。境目でにじんだ色は、いちばん近い色の地質にする（離れすぎなら分からない）
+      v = 0;
+      let bd = 3 * 12 * 12;
+      units.forEach((u, i) => { const d = (u.r - r0) ** 2 + (u.g - g0) ** 2 + (u.b - b0) ** 2; if (d < bd) { bd = d; v = i + 1; } });
+      byColor.set(k, v);
+    }
+    return v;
+  };
+  const idx = new Uint16Array(W * H);
+  for (let y = 0; y < H; y++) {
+    const my = Math.min(MH - 1, Math.floor((gy0 + y + 0.5) / f) - py0);
+    for (let x = 0; x < W; x++) {
+      const mx = Math.min(MW - 1, Math.floor((gx0 + x + 0.5) / f) - px0);
+      const o = (my * MW + mx) * 4;
+      if (px[o + 3] < 128) continue;   // 海・データなし
+      idx[y * W + x] = look(px[o], px[o + 1], px[o + 2]);
+    }
+  }
+  return { idx, units, hard: Float32Array.from(units, hardOf) };
+}
+
 /* ===================== 計算係（Worker）とのやりとり ===================== */
 let WORKER = null;
 function worker() {
@@ -780,6 +862,10 @@ async function runSearch(opt = {}) {
     setProg(0.45, '地図データ（道路・崖・川）を読み込んでいます');
     const vec = await loadVectors(g, (f) => setProg(0.45 + f * 0.25, `地図データを読み込んでいます（${Math.round(f * 100)}%）`));
     const t2 = Date.now();
+    setProg(0.7, '地質図を読み込んでいます');
+    let geo = null;
+    try { geo = await loadGeology(g); } catch (e) { console.warn('地質図', e); }
+    GEO_UNITS = geo ? geo.units : [];
     setProg(0.72, '計算しています');
     const m = vec.masks;
     let nSeaFix = 0;
@@ -788,7 +874,8 @@ async function runSearch(opt = {}) {
     const loaded = await wcall({
       cmd: 'load', key: g.key, W: g.W, H: g.H, res: g.res, inner: g.inner, chanArea: CHAN_AREA,
       elev: dem.elev, road: m.road, lane: m.lane, path: m.path, node: m.node, rock: m.rock, earth: m.earth, water: m.water,
-    }, [dem.elev.buffer, m.road.buffer, m.lane.buffer, m.path.buffer, m.node.buffer, m.rock.buffer, m.earth.buffer, m.water.buffer]);
+      geoIdx: geo ? geo.idx : null, geoH: geo ? geo.hard : null,
+    }, [dem.elev.buffer, m.road.buffer, m.lane.buffer, m.path.buffer, m.node.buffer, m.rock.buffer, m.earth.buffer, m.water.buffer, ...(geo ? [geo.idx.buffer] : [])]);
     setProg(0.9, '点数をつけています');
     const sc = await wcall({ cmd: 'score', opt: UI.opt });
     const ibox = boxOfGrid(g);
@@ -797,7 +884,7 @@ async function runSearch(opt = {}) {
     const info = {
       areaKm2: (distM({ lat: ibox.n, lon: ibox.w }, { lat: ibox.n, lon: ibox.e }) * distM({ lat: ibox.n, lon: ibox.w }, { lat: ibox.s, lon: ibox.w })) / 1e6,
       frac5: dem.frac5, landFrac: loaded.stats.landFrac, vecFail: vec.nFail, sec: (Date.now() - t0) / 1000,
-      secDem: (t1 - t0) / 1000, secVec: (t2 - t1) / 1000, secCalc: (Date.now() - t2) / 1000, seaFixed: nSeaFix, counts: vec.counts, townFrac: loaded.stats.townFrac,
+      secDem: (t1 - t0) / 1000, secVec: (t2 - t1) / 1000, secCalc: (Date.now() - t2) / 1000, seaFixed: nSeaFix, counts: vec.counts, townFrac: loaded.stats.townFrac, geoFail: !geo, geoUnits: GEO_UNITS.length,
     };
     await applyScore(sc, ctx, ibox, { info, rrimUrl });
     setProg(1, '');
@@ -849,7 +936,11 @@ function toCands(r, ctx) {
       accD: c.accD != null ? Math.round(c.accD) : null,
       svD: c.svD != null ? Math.round(c.svD) : null, sv: c.sx >= 0 ? ll(c.sx, c.sy) : null, svVis: !!c.svVis,
       hRoad: c.hRoad != null ? r1(c.hRoad) : null, chanA: c.chanA === -1 ? -1 : Math.round(c.chanA),
-      seaD: c.seaD != null ? Math.round(c.seaD) : null, status: 'new', note: '',
+      seaD: c.seaD != null ? Math.round(c.seaD) : null,
+      // 重みをかけない手がかり（判定から重みを計算するのに使う）と、地質図の地質・硬さ
+      cr: c.raw.map(r3), gh: c.gh != null ? r1(c.gh) : null,
+      geo: c.geo >= 0 && GEO_UNITS[c.geo] ? GEO_UNITS[c.geo].lithology_ja.replace(/\s+/g, ' ') : '', gs: c.geo >= 0 && GEO_UNITS[c.geo] ? GEO_UNITS[c.geo].symbol : '',
+      status: 'new', note: '',
     };
   });
 }
@@ -941,6 +1032,7 @@ function reasonList(c) {
   if (sea >= 0.3) out.push(`海岸の急な崖（海から約 ${c.seaD} m）。海食崖や波食棚が見られることがある`);
   if (steep >= 0.3) out.push(`山地の急斜面（傾斜 ${c.slope}°）。土が薄く岩が出やすい`);
   if (town >= 0.3) out.push(`街なかの道に面した斜面（道から ${c.svD ?? '?'} m）。宅地や道を作るときに削った所で、ストリートビューで見やすい。擁壁・吹付け・石垣のことも多い`);
+  if (c.geo && c.gh != null && c.gh >= 0.9) out.push(`地質図では硬い岩（${c.geo}）。硬い岩は吹付けなしで急な崖のまま立ちやすい`);
   if (!out.length) out.push('弱い手がかりがいくつか重なっている');
   return out;
 }
@@ -973,6 +1065,7 @@ function renderPlan() {
   else if (nSv) parts.push(`道から見える ${nSv} 件`);
   let html = parts.join('・');
   if (I.vecFail) html += `<br><span style="color:var(--warn)">地図データ ${I.vecFail} 枚が読めず、その部分は道路・崖記号を使っていません</span>`;
+  if (I.geoFail) html += '<br><span style="color:var(--warn)">地質図を読めなかったので、今回は地質を使っていません</span>';
   if (!PLAN.ctx) html += `<br><span class="small">ほかの端末から受け取った候補です。色の地図を出すには </span><button class="btn" id="btnRecalc" style="min-height:30px;padding:3px 8px">この範囲で計算し直す</button>`;
   $('#sum').innerHTML = html;
   const rb = $('#btnRecalc'); if (rb) rb.onclick = () => runSearch({ box: PLAN.bbox, keep: true });
@@ -981,10 +1074,10 @@ function renderPlan() {
 function renderCandList() {
   if (!PLAN) return;
   const f = CAND_FILTER;
-  const L = PLAN.cands.filter((c) => f === 'all' || (f === 'star' && c.status === 'star') || (f === 'new' && c.status === 'new') || (f === 'done' && ['hit', 'miss', 'covered'].includes(c.status)) || (f === 'sv' && c.svVis));
+  const L = PLAN.cands.filter((c) => f === 'all' || (f === 'star' && c.status === 'star') || (f === 'new' && c.status === 'new') || (f === 'done' && ['hit', 'miss', 'covered'].includes(c.status)) || (f === 'sv' && c.svVis) || (f === 'nojd' && !(labelNear(c) || {}).sv));
   $('#candList').innerHTML = L.map((c) => `<li data-id="${c.id}" class="${SEL && SEL.id === c.id ? 'sel' : ''}">
     <span class="num ${band(c)} st-${c.status}">${c.n}</span>
-    <div class="li-main"><b>露頭らしさ ${c.score.toFixed(2)}</b> ${statusTag(c.status)}${c.svVis ? '<span class="tag sv" title="道に面していて、ストリートビューで見られそう">道から見える</span>' : ''}${c.kept ? '<span class="tag">前の計算から</span>' : ''}
+    <div class="li-main"><b>露頭らしさ ${c.score.toFixed(2)}</b> ${statusTag(c.status)}${c.svVis ? '<span class="tag sv" title="道に面していて、ストリートビューで見られそう">道から見える</span>' : ''}${c.kept ? '<span class="tag">前の計算から</span>' : ''}${jdTag(c)}
     <small>${esc(shortReasons(c))}</small><small>${esc(accessText(c))}</small>${c.note ? `<small>📝 ${esc(c.note)}</small>` : ''}</div></li>`).join('')
     || '<li style="cursor:default"><span class="small">この条件の候補はありません。</span></li>';
 }
@@ -1039,6 +1132,7 @@ function showCandDetail(c) {
   const sp = svPoint(c);
   const sv = !!sp && sp.d <= 200;
   const linked = RECS.filter((r) => r.candId === c.id);
+  const jd = (labelNear(c) || {}).sv || null;
   d.innerHTML = `
     <button class="back" data-act="back">‹ 候補の一覧へ</button>
     <div style="display:flex;align-items:center;gap:10px;margin:6px 0">
@@ -1053,6 +1147,7 @@ function showCandDetail(c) {
       <dt>斜面の向き</dt><dd>${c.aspect != null ? `${dir8(c.aspect)}向き（${c.aspect}°）` : '—'}</dd>
       <dt>道路から</dt><dd>${roadText(c).replace(/^道から /, '')}</dd>
       ${c.svVis ? `<dt>道から見えるか</dt><dd>見えそう（${sp && sp.d != null ? `${sp.d} m 先の道に面している` : '道に面している'}）</dd>` : ''}
+      ${c.geo ? `<dt>地質図</dt><dd>${esc(c.geo)}（${hardText(c.gh)}）</dd>` : ''}
       <dt>緯度・経度</dt><dd>${c.lat.toFixed(5)}, ${c.lon.toFixed(5)}</dd>
     </dl>
     <h3>見て確かめる</h3>
@@ -1062,6 +1157,9 @@ function showCandDetail(c) {
       ${sv ? `<a class="btn" target="_blank" rel="noopener" href="${streetURL(c)}">ストリートビュー</a>` : '<button class="btn" disabled title="道路から 200 m 以上はなれています">ストリートビュー（道から遠い）</button>'}
       <a class="btn" target="_blank" rel="noopener" href="${gsiURL(c)}">地理院地図</a>
     </div>
+    <h3>ストリートビューで見た結果</h3>
+    <div class="seg" id="candJudge">${Object.entries(SVJ).map(([k, t]) => `<button data-jd="${k}" aria-pressed="${jd === k}">${t}</button>`).join('')}</div>
+    <p class="small">判定は「細かい設定」の「判定から重みを計算する」に使います。同じボタンをもう一度押すと取り消せます。</p>
     <h3>行く</h3>
     <div class="grid2">
       <button class="btn" data-act="nav">ここまで案内（GPS）</button>
@@ -1078,10 +1176,18 @@ function showCandDetail(c) {
 }
 function onCandDetailClick(e) {
   const c = SEL && SEL.type === 'cand' ? candById(SEL.id) : null;
-  const a = e.target.closest('[data-act],[data-st],[data-rec]');
+  const a = e.target.closest('[data-act],[data-st],[data-rec],[data-jd]');
   if (!a) return;
   if (a.dataset.rec) { e.preventDefault(); openRec(a.dataset.rec); return; }
   if (!c) return;
+  if (a.dataset.jd) {
+    const cur = (labelNear(c) || {}).sv || null;
+    const v = cur === a.dataset.jd ? null : a.dataset.jd;
+    setLabel(c, { sv: v });
+    $$('#candJudge button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.jd === v)));
+    renderCandList();
+    return;
+  }
   if (a.dataset.st) { setCandStatus(c.id, a.dataset.st); $$('#candStatus button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.st === c.status))); return; }
   const act = a.dataset.act;
   if (act === 'back') { setSel(null); showFindMain(); }
@@ -1096,6 +1202,9 @@ function setCandStatus(id, st) {
   savePlan();
   refreshCandMarker(c);
   renderCandList();
+  // 現地の結果も判定に入れる（ストリートビューの判定より確かなので、重みの計算ではこちらを使う）
+  if (st === 'hit' || st === 'covered' || st === 'miss') setLabel(c, { field: st });
+  else if ((labelNear(c) || {}).field) setLabel(c, { field: null });
 }
 function view3D(c) {
   if (!UI.three) set3D(true, { keepCam: true });
@@ -1305,6 +1414,212 @@ async function renamePlace(k) {
   renderRecs();
   toast(`${rs.length} 件を「${name || NO_PLACE}」にしました`);
 }
+
+/* ---------- 判定（ストリートビューや現地で見た結果） ----------
+   候補ごとに「岩が見えた・コンクリート・草木・見られない」を残し、「判定から重みを計算する」に使う。
+   判定は候補ではなく場所（緯度経度）につけるので、計算し直して候補が変わっても 15 m 以内の候補に出る。
+   判定には、そのときの手がかりの値（f）を入れておく。ほかの範囲の判定も、まとめて重みの計算に使えるように。
+   f = { c: 重みをかけない手がかり 7 つ, h: 地質の硬さ, sl: 傾斜, v: 道から見えるか, g: 地質の名前 } */
+const SVJ = { rock: '岩が見えた', concrete: 'コンクリート', veg: '草木', nosv: '見られない' };
+const SVJ_TAG = { rock: ['hit', 'SV 岩'], concrete: ['covered', 'SV コンクリート'], veg: ['covered', 'SV 草木'], nosv: ['', 'SV なし'] };
+const LABEL_NEAR = 15;
+const LABEL_PATH = 'labels.json';
+let LABELS = new Map();
+async function loadLabels() {
+  try { const a = await IDB.get('kv', 'labels'); LABELS = new Map((a || []).map((l) => [l.id, l])); } catch { LABELS = new Map(); }
+}
+async function saveLabels() {
+  try { await IDB.put('kv', [...LABELS.values()], 'labels'); } catch (e) { toast('判定を保存できませんでした：' + e.message); }
+  if (SYNC.cfg) syncSoon();
+  renderFitInfo();
+}
+function labelNear(p) {
+  let best = null, bd = LABEL_NEAR;
+  for (const l of LABELS.values()) {
+    if (l.del) continue;
+    const d = distM(l, p);
+    if (d < bd) { bd = d; best = l; }
+  }
+  return best;
+}
+function jdTag(c) {
+  const l = labelNear(c);
+  if (!l || !l.sv) return '';
+  const [cls, t] = SVJ_TAG[l.sv] || ['', l.sv];
+  return `<span class="tag ${cls}">${t}</span>`;
+}
+function featOf(c) {
+  let x = c.cr;
+  // 1.6 までの候補には重みをかけない値がないので、重みで割って戻す（重み 0 の手がかりは 0 になる）
+  if (!x && Array.isArray(c.cues) && PLAN && PLAN.opt) {
+    const w = PLAN.opt.w, wv = [w.cliff, w.cliff * 0.6, w.road, w.stream, w.sea, w.steep, w.town ?? 0];
+    x = c.cues.map((v, i) => (wv[i] > 0 ? Math.min(1, v / wv[i]) : 0));
+  }
+  return { c: x ? x.map(r3) : null, h: c.gh ?? null, sl: c.slope ?? null, v: c.svVis ? 1 : 0, g: c.geo || '' };
+}
+async function setLabel(c, patch) {
+  const cur = labelNear(c);
+  if (!cur && !patch.sv && !patch.field) return;
+  const l = Object.assign({ id: uid('l'), lat: c.lat, lon: c.lon, sv: null, field: null }, cur || {}, patch, { at: Date.now(), f: featOf(c), ver: VERSION });
+  if (!l.sv && !l.field) l.del = true; else delete l.del;   // 取り消した判定は、ほかの端末にも消したと伝えるため残す
+  LABELS.set(l.id, l);
+  await saveLabels();
+}
+function mergeLabels(arr) {
+  let n = 0;
+  for (const l of Array.isArray(arr) ? arr : []) {
+    if (!l || typeof l.id !== 'string' || typeof l.lat !== 'number' || typeof l.lon !== 'number') continue;
+    const cur = LABELS.get(l.id);
+    if (!cur || (l.at || 0) > (cur.at || 0)) { LABELS.set(l.id, l); n++; }
+  }
+  return n;
+}
+// 送る形はいつも同じ並びにする（中身が同じなら sha も同じになり、送り直さない）
+const canonLabel = (l) => ({ id: l.id, lat: l.lat, lon: l.lon, at: l.at || 0, sv: l.sv ?? null, field: l.field ?? null, del: l.del ? true : undefined, f: l.f ?? null, ver: l.ver ?? '' });
+const labelBytes = () => new TextEncoder().encode(JSON.stringify([...LABELS.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).map(canonLabel)));
+// いま読んでいる範囲の手がかりを、好きな地点で取る（判定の読み込みと試験に使う）
+async function sampleAt(pts) {
+  if (!PLAN || !PLAN.ctx) return pts.map(() => null);
+  const c = PLAN.ctx;
+  const xy = pts.map((p) => [Math.floor(lon2x(p.lon, c.zA) - c.gx0), Math.floor(lat2y(p.lat, c.zA) - c.gy0)]);
+  const r = await wcall({ cmd: 'sample', pts: xy });
+  return r.pts.map((s) => (s ? {
+    c: s.raw.map(r3), h: s.gh != null ? r1(s.gh) : null, sl: Number.isFinite(s.slope) ? Math.round(s.slope) : null, v: s.vis ? 1 : 0,
+    g: s.geo >= 0 && GEO_UNITS[s.geo] ? GEO_UNITS[s.geo].lithology_ja.replace(/\s+/g, ' ') : '',
+  } : null));
+}
+
+/* ---------- 判定から重みを決める ----------
+   アプリと同じ点数の式（手がかり × 重みを合わせ、地質の硬さをかける）で、重みだけを動かして、
+   岩が見えた所が上に来る度合い（AUC）がいちばん高くなる重みをさがす。傾斜の目安（40〜50° など）は動かさない。
+   判定が少ないうちは合わせすぎるので、判定を 5 組に分けて「計算に使わなかった判定」でも確かめる */
+const FIT_KEYS = ['cliff', 'road', 'stream', 'sea', 'steep', 'town', 'geo'];
+const FIT_LABEL = { cliff: '崖の記号', road: '道路の切土', stream: '沢沿い', sea: '海食崖', steep: '山地の急斜面', town: '街なかの斜面', geo: '地質（硬い岩）' };
+let FIT_W = null;
+// 現地の結果があればそちらを使う。見られない・分からないは使わない
+function labelY(l) {
+  if (l.del || !l.f || !Array.isArray(l.f.c)) return null;
+  if (l.field === 'hit') return 1;
+  if (l.field === 'covered' || l.field === 'miss') return 0;
+  if (l.sv === 'rock') return 1;
+  if (l.sv === 'concrete' || l.sv === 'veg') return 0;
+  return null;
+}
+function fitData() {
+  // 15 m 以内の判定は同じ斜面とみなし、新しいほうだけ使う
+  const ls = [...LABELS.values()].filter((l) => labelY(l) != null).sort((a, b) => (b.at || 0) - (a.at || 0));
+  const out = [];
+  for (const l of ls) if (!out.some((o) => distM(o, l) < LABEL_NEAR)) out.push(l);
+  return out.map((l) => ({ y: labelY(l), x: l.f.c, h: l.f.h ?? null, lat: l.lat, lon: l.lon }));
+}
+function scoreW(w, d) {
+  const x = d.x, wv = [w.cliff, w.cliff * 0.6, w.road, w.stream, w.sea, w.steep, w.town];
+  let p = 1;
+  for (let c = 0; c < 7; c++) if (c !== 2 && c !== 6) p *= 1 - wv[c] * (x[c] || 0);
+  p *= 1 - Math.max(wv[2] * (x[2] || 0), wv[6] * (x[6] || 0));
+  return (1 - p) * (d.h == null ? 1 : 1 - w.geo * (1 - d.h));
+}
+// AUC を順位から出す（Mann–Whitney の U）。[同点を半分と数える AUC, 同点を数えない AUC]
+function aucBoth(pairs) {
+  const a = pairs.slice().sort((x, y) => x.s - y.s);
+  let np = 0, nn = 0, rsum = 0, tie = 0;
+  for (let i = 0; i < a.length;) {
+    let j = i, p = 0, n = 0;
+    while (j < a.length && a[j].s === a[i].s) { if (a[j].y) p++; else n++; j++; }
+    rsum += p * (i + 1 + j) / 2;   // 同じ点数の組には順位の平均をつける
+    tie += p * n; np += p; nn += n;
+    i = j;
+  }
+  if (!np || !nn) return [NaN, NaN];
+  const U = rsum - (np * (np + 1)) / 2;
+  return [U / (np * nn), (U - 0.5 * tie) / (np * nn)];
+}
+const aucOf = (pairs) => aucBoth(pairs)[0];
+const aucW = (w, D) => aucOf(D.map((d) => ({ y: d.y, s: scoreW(w, d) })));
+function fitW(D, w0) {
+  // 毎回、7 つの重みのどれか 1 つを 0.05 きざみで動かした中から、いちばんよくなるものを選ぶ（よくならなくなったら終わり）。
+  // 点数が同じ組は「当たり」に数えない：重みを 0 にして全部同じ点数にすると AUC が 0.5 になり、それで止まってしまうので。
+  // 今の重みから離れるほど少し損にする（判定が少ないときに合わせすぎないため）
+  const pen = (w) => 0.02 * FIT_KEYS.reduce((s, k) => s + (w[k] - w0[k]) ** 2, 0);
+  const obj = (w) => aucBoth(D.map((d) => ({ y: d.y, s: scoreW(w, d) })))[1] - pen(w);
+  let w = Object.assign({}, w0), best = obj(w);
+  for (let round = 0; round < 40; round++) {
+    let bw = null, bo = best;
+    for (const k of FIT_KEYS) {
+      for (let j = 0; j <= 20; j++) {
+        if (Math.abs(j / 20 - w[k]) < 1e-9) continue;
+        const t = Object.assign({}, w, { [k]: j / 20 });
+        const o = obj(t);
+        if (o > bo + 1e-9) { bo = o; bw = t; }
+      }
+    }
+    if (!bw) break;
+    w = bw; best = bo;
+  }
+  return w;
+}
+function crossAuc(D, w0, k = 5) {
+  // 岩とそれ以外を別々に k 組へ順に配る（毎回同じ分け方）
+  const fold = new Map();
+  D.filter((d) => d.y).forEach((d, i) => fold.set(d, i % k));
+  D.filter((d) => !d.y).forEach((d, i) => fold.set(d, i % k));
+  const held = [];
+  for (let f = 0; f < k; f++) {
+    const te = D.filter((d) => fold.get(d) === f);
+    if (!te.length) continue;
+    const w = fitW(D.filter((d) => fold.get(d) !== f), w0);
+    for (const d of te) held.push({ y: d.y, s: scoreW(w, d) });
+  }
+  return aucOf(held);
+}
+function renderFitInfo() {
+  const el = $('#fitInfo');
+  if (!el) return;
+  const all = [...LABELS.values()].filter((l) => !l.del);
+  const n = (f) => all.filter(f).length;
+  const D = fitData(), np = D.filter((d) => d.y).length, nn = D.length - np;
+  let t = all.length
+    ? `判定 ${all.length} 件（ストリートビュー：岩 ${n((l) => l.sv === 'rock')}・コンクリート ${n((l) => l.sv === 'concrete')}・草木 ${n((l) => l.sv === 'veg')}・見られない ${n((l) => l.sv === 'nosv')}／現地の結果 ${n((l) => !!l.field)}）。重みの計算に使えるのは、岩 ${np} 件とそれ以外 ${nn} 件。`
+    : 'まだ判定がありません。候補の画面の「ストリートビューで見た結果」を押すと、ここにたまります。';
+  if (np < 5 || nn < 5) t += '重みの計算には、岩とそれ以外が 5 件以上ずつ要ります。';
+  el.textContent = t;
+  $('#btnFit').disabled = np < 5 || nn < 5;
+  $('#btnLabelsCSV').disabled = !all.length;
+}
+async function runFit() {
+  const D = fitData();
+  const out = $('#fitOut');
+  out.innerHTML = '<p>計算しています…</p>';
+  await sleep(30);
+  const w0 = Object.assign({}, DEF_OPT.w, UI.opt.w);
+  const w1 = fitW(D, w0);
+  const a0 = aucW(w0, D), a1 = aucW(w1, D), cv = crossAuc(D, w0);
+  const good = cv >= a0 + 0.03;
+  FIT_W = w1;
+  const np = D.filter((d) => d.y).length;
+  out.innerHTML = `<table class="fit"><tr><th>手がかり</th><th>いま</th><th>計算した重み</th></tr>${FIT_KEYS.map((k) => `<tr><td>${FIT_LABEL[k]}</td><td>${w0[k].toFixed(2)}</td><td${Math.abs(w1[k] - w0[k]) >= 0.049 ? ' class="chg"' : ''}>${w1[k].toFixed(2)}</td></tr>`).join('')}</table>
+    <p>判定 ${D.length} 件（岩 ${np} 件）で計算しました。岩が見えた所が上に来る度合い（AUC。岩が見えた所とそうでない所を 1 組ずつ比べて、岩のほうが点数の高い割合。0.5 はでたらめ、1 は完ぺき）は、いまの重みで <b id="fitA0">${a0.toFixed(2)}</b>、計算した重みで <b id="fitA1">${a1.toFixed(2)}</b>。計算に使わなかった判定で確かめると <b id="fitCV">${cv.toFixed(2)}</b>（判定を 5 組に分け、4 組で計算して残りの 1 組で確かめた）。</p>
+    <p><b>${good ? '計算した重みのほうが、ほかの場所でもよく当たりそうです。' : '計算した重みは使った判定には合いますが、ほかの場所でも当たるとまでは言えません。判定を増やしてから計算し直すのがおすすめです。'}</b></p>
+    <div class="row"><button class="btn${good ? ' primary' : ''}" id="btnFitUse">この重みを使う</button></div>`;
+}
+function useFit() {
+  if (!FIT_W) return;
+  UI.opt.w = Object.assign({}, UI.opt.w, FIT_W);
+  saveUI(); syncOptUI();
+  $('#fitOut').innerHTML = '<p>重みを変えました。「はじめの値に戻す」で元に戻せます。</p>';
+  if (PLAN) rescore();
+}
+function exportLabelsCSV() {
+  const ls = [...LABELS.values()].filter((l) => !l.del).sort((a, b) => (a.at || 0) - (b.at || 0));
+  if (!ls.length) { toast('判定がありません'); return; }
+  const rows = [['id', '緯度', '経度', 'ストリートビュー', '現地', '日時', ...CUE_LABEL, '地質の硬さ', '地質', '傾斜', '道から見える', '版']];
+  for (const l of ls) {
+    const f = l.f || {}, x = f.c || [];
+    rows.push([l.id, l.lat, l.lon, l.sv ? SVJ[l.sv] : '', l.field ? STATUS[l.field] : '', new Date(l.at || 0).toLocaleString('ja-JP'),
+      ...CUE_LABEL.map((_, i) => x[i] ?? ''), f.h ?? '', f.g || '', f.sl ?? '', f.v ? 'yes' : '', l.ver || '']);
+  }
+  deliver(`露頭さがし_判定_${ymd()}.csv`, csvBlob(rows));
+}
 const thumbURLs = new Map();
 async function photoURL(id) {
   if (thumbURLs.has(id)) return thumbURLs.get(id);
@@ -1481,7 +1796,7 @@ async function syncNow() {
   if (SYNC.busy) { SYNC.again = true; return false; }
   if (!navigator.onLine) { SYNC.err = 'net'; renderSync(); return false; }
   SYNC.busy = true; SYNC.again = false; renderSync();
-  let changed = false;
+  let changed = false, labelsIn = 0;
   const st = await syncState();
   const isDirty = (id) => st.dirty.includes(id);
   const undirty = (id) => { st.dirty = st.dirty.filter((x) => x !== id); };
@@ -1509,6 +1824,12 @@ async function syncNow() {
       const m = /^records\/(.+)\.json$/.exec(p);
       if (m && recById(m[1]) && !isDirty(m[1])) { await dropLocalRec(m[1]); changed = true; }
     }
+    // 判定（labels.json 1 つ）：ほかの端末の判定と合わせる。同じ判定は、あとで直したほうを残す
+    if (remote.has(LABEL_PATH) && st.shas[LABEL_PATH] !== remote.get(LABEL_PATH)) {
+      try { labelsIn = mergeLabels(JSON.parse(new TextDecoder().decode(await ghBlob(remote.get(LABEL_PATH))))); } catch (e) { if (e.status) throw e; }
+      st.shas[LABEL_PATH] = remote.get(LABEL_PATH);
+      if (labelsIn) { try { await IDB.put('kv', [...LABELS.values()], 'labels'); } catch { /* 表示はできる */ } }
+    }
     await saveSyncState();
     // 2) この端末で消したものをクラウドからも消す
     for (const p of [...st.gone]) {
@@ -1534,6 +1855,11 @@ async function syncNow() {
       st.shas[p] = remote.get(p);
       await saveSyncState();
     }
+    // この端末の判定を送る（合わせた中身がクラウドと同じなら送らない）
+    if (LABELS.size) {
+      const u8 = labelBytes();
+      if ((await gitSha(u8)) !== remote.get(LABEL_PATH)) remote.set(LABEL_PATH, await ghPut(LABEL_PATH, u8, remote.get(LABEL_PATH), '判定を保存'));
+    }
     st.shas = Object.fromEntries(remote);
     st.at = Date.now();
     await saveSyncState();
@@ -1553,6 +1879,7 @@ async function syncNow() {
       if (CUR_REC) fillRecForm(CUR_REC);
       fillPlaces();
     }
+    if (labelsIn) { renderCandList(); renderFitInfo(); }
     renderSync();
     if (SYNC.again && SYNC.cfg) { SYNC.again = false; setTimeout(syncNow, 1200); }
   }
@@ -1717,7 +2044,7 @@ function buildKML(cands, recs, photoPath) {
   if (cands.length) {
     parts.push('<Folder><name>露頭の候補</name>');
     for (const c of cands) {
-      const html = `<b>露頭らしさ ${c.score.toFixed(2)}</b>（${STATUS[c.status]}）<ul>${reasonList(c).map((r) => `<li>${esc(r)}</li>`).join('')}</ul>標高 ${Math.round(c.elev)} m・傾斜 ${c.slope}°${c.aspect != null ? `・${dir8(c.aspect)}向き` : ''}・道から ${c.roadD != null ? c.roadD + ' m' : '—'}${c.svVis ? '・道から見えそう' : ''}${c.note ? `<br>メモ：${esc(c.note)}` : ''}`;
+      const html = `<b>露頭らしさ ${c.score.toFixed(2)}</b>（${STATUS[c.status]}）<ul>${reasonList(c).map((r) => `<li>${esc(r)}</li>`).join('')}</ul>標高 ${Math.round(c.elev)} m・傾斜 ${c.slope}°${c.aspect != null ? `・${dir8(c.aspect)}向き` : ''}・道から ${c.roadD != null ? c.roadD + ' m' : '—'}${c.svVis ? '・道から見えそう' : ''}${c.geo ? `<br>地質図：${esc(c.geo)}（${hardText(c.gh)}）` : ''}${c.note ? `<br>メモ：${esc(c.note)}` : ''}`;
       parts.push(`<Placemark><name>候補${c.n}</name><styleUrl>#${candStyle(c)}</styleUrl><description>${cdata(html)}</description><Point><coordinates>${c.lon},${c.lat},0</coordinates></Point></Placemark>`);
     }
     parts.push('</Folder>');
@@ -1797,7 +2124,7 @@ function exportCandKML() {
 function candGeoJSON() {
   return FC(PLAN.cands.map((c) => ({
     type: 'Feature', geometry: { type: 'Point', coordinates: [c.lon, c.lat] },
-    properties: { no: c.n, score: c.score, status: STATUS[c.status], reasons: shortReasons(c), elev_m: Math.round(c.elev), slope_deg: c.slope, face: c.aspect != null ? dir8(c.aspect) : '', road_m: c.roadD, streetview: c.svVis ? 'yes' : '', note: c.note || '' },
+    properties: { no: c.n, score: c.score, status: STATUS[c.status], reasons: shortReasons(c), elev_m: Math.round(c.elev), slope_deg: c.slope, face: c.aspect != null ? dir8(c.aspect) : '', road_m: c.roadD, streetview: c.svVis ? 'yes' : '', geology: c.geo || '', hardness: c.gh ?? '', note: c.note || '' },
   })));
 }
 function exportCandGJ() {
@@ -1826,17 +2153,21 @@ function exportGeomap() {
 function exportCSV() {
   const recs = shownRecs();
   if (!recs.length) { toast('記録がありません'); return; }
-  const q = (v) => { const s = String(v ?? ''); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
   // 場所の列は 1.6 で足した。前からの列の並びは変えない
   const rows = [['番号', '結果', '緯度', '経度', '精度m', '岩相', '走向傾斜', 'メモ', '写真枚数', '日時', '候補番号', '場所']];
   for (const r of recs) rows.push([r.no, REC_STATUS[r.status], r.lat, r.lon, r.acc ?? '', r.lith, r.sd, r.memo, r.photos.length, new Date(r.time).toLocaleString('ja-JP'), r.candId ? (candById(r.candId) || {}).n ?? '' : '', placeOf(r)]);
-  deliver(`露頭の記録${placeTag()}_${ymd()}.csv`, new Blob(['﻿' + rows.map((r) => r.map(q).join(',')).join('\r\n')], { type: 'text/csv' }));
+  deliver(`露頭の記録${placeTag()}_${ymd()}.csv`, csvBlob(rows));
 }
+// Excel で文字化けしないよう、先頭に BOM をつける
+const csvBlob = (rows) => {
+  const q = (v) => { const s = String(v ?? ''); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+  return new Blob(['\ufeff' + rows.map((r) => r.map(q).join(',')).join('\r\n')], { type: 'text/csv' });
+};
 const blobToDataURL = (b) => new Promise((res, rej) => { const f = new FileReader(); f.onload = () => res(f.result); f.onerror = () => rej(f.error); f.readAsDataURL(b); });
 async function exportBackup() {
   const photos = [];
   for (const r of RECS) for (const id of r.photos) { const p = await getPhoto(id); if (p) photos.push({ id: p.id, recId: p.recId, time: p.time, data: await blobToDataURL(p.blob) }); }
-  const out = { app: 'rotou-sagashi', v: 1, saved: new Date().toISOString(), plan: PLAN, records: RECS, photos };
+  const out = { app: 'rotou-sagashi', v: 1, saved: new Date().toISOString(), plan: PLAN, records: RECS, photos, labels: [...LABELS.values()] };
   await deliver(`露頭さがし_まるごと_${ymd()}.json`, new Blob([JSON.stringify(out)], { type: 'application/json' }));
 }
 async function importBackup(file) {
@@ -1859,7 +2190,9 @@ async function importBackup(file) {
   if (js.plan && js.plan.cands) {
     if (!PLAN || (await confirmDlg(`ファイルの候補 ${js.plan.cands.length} 件で、いまの候補を置きかえますか？`, '置きかえる'))) { await setPlanFromOutside(js.plan, { stay: !!js.records?.length }); }
   }
-  toast(`記録 ${nR} 件・写真 ${nP} 枚を読み込みました`);
+  let nL = 0;
+  if (Array.isArray(js.labels)) { nL = mergeLabels(js.labels); if (nL) { await saveLabels(); renderCandList(); } }
+  toast(`記録 ${nR} 件・写真 ${nP} 枚${nL ? `・判定 ${nL} 件` : ''}を読み込みました`);
 }
 async function setPlanFromOutside(p, o = {}) {
   PLAN = p;
@@ -1885,12 +2218,14 @@ async function deflate(u8) { const s = new Blob([u8]).stream().pipeThrough(new C
 async function inflate(u8) { const s = new Blob([u8]).stream().pipeThrough(new DecompressionStream('deflate-raw')); return new Uint8Array(await new Response(s).arrayBuffer()); }
 async function packPlan(plan, cands) {
   const b = plan.bbox;
+  const gl = [...new Set(cands.map((x) => x.geo || '').filter(Boolean))];   // 地質の名前は表にして番号で送る（QR を短くするため）
   const c = {
-    v: 1, m: plan.made, b: b ? [r5(b.w), r5(b.s), r5(b.e), r5(b.n)] : null, o: plan.opt,
+    v: 1, m: plan.made, b: b ? [r5(b.w), r5(b.s), r5(b.e), r5(b.n)] : null, o: plan.opt, g: gl,
     c: cands.map((x) => [r5(x.lat), r5(x.lon), Math.round(x.score * 100), x.cues.map((v) => Math.round(v * 9)).join(''), Math.round(x.elev), x.slope, x.aspect ?? -1, x.roadD ?? -1, ST_CODE[x.status] ?? 0,
       x.road ? Math.round((x.road.lat - x.lat) * 1e5) : 0, x.road ? Math.round((x.road.lon - x.lon) * 1e5) : 0, x.hRoad != null ? Math.round(x.hRoad) : -999,
       x.chanA === -1 ? -1 : Math.round((x.chanA || 0) / 100), x.seaD ?? -1, x.area, x.note || '', x.accD ?? -1,
-      x.svD ?? -1, x.sv ? Math.round((x.sv.lat - x.lat) * 1e5) : 0, x.sv ? Math.round((x.sv.lon - x.lon) * 1e5) : 0, x.svVis ? 1 : 0]),
+      x.svD ?? -1, x.sv ? Math.round((x.sv.lat - x.lat) * 1e5) : 0, x.sv ? Math.round((x.sv.lon - x.lon) * 1e5) : 0, x.svVis ? 1 : 0,
+      gl.indexOf(x.geo || ''), x.gh != null ? Math.round(x.gh * 10) : -1, x.cr ? x.cr.map((v) => Math.round(v * 9)).join('') : '']),
   };
   const u8 = new TextEncoder().encode(JSON.stringify(c));
   if (typeof CompressionStream !== 'undefined') return 'z' + b64url(await deflate(u8));
@@ -1908,6 +2243,8 @@ async function unpackPlan(s) {
     accD: a[16] == null || a[16] < 0 ? null : a[16],
     svD: a[17] == null || a[17] < 0 ? null : a[17],
     sv: a[17] == null || a[17] < 0 ? null : { lat: r6(a[0] + a[18] / 1e5), lon: r6(a[1] + a[19] / 1e5) }, svVis: a[20] === 1,
+    geo: a[21] >= 0 && Array.isArray(c.g) ? c.g[a[21]] || '' : '', gh: a[22] == null || a[22] < 0 ? null : a[22] / 10,
+    ...(a[23] ? { cr: String(a[23]).split('').map((d) => +d / 9) } : {}),
   }));
   return { v: 1, made: c.m, bbox: c.b ? { w: c.b[0], s: c.b[1], e: c.b[2], n: c.b[3] } : null, opt: normOpt(c.o), ctx: null, info: {}, cands };
 }
@@ -2139,6 +2476,9 @@ function initUI() {
   });
   $('#recPlace').addEventListener('change', (e) => { const v = e.target.value; choosePlace(v === '*' ? null : v.slice(2)); });
   addEventListener('online', () => fillPlaces());
+  $('#btnFit').addEventListener('click', runFit);
+  $('#btnLabelsCSV').addEventListener('click', exportLabelsCSV);
+  $('#fitOut').addEventListener('click', (e) => { if (e.target.closest('#btnFitUse')) useFit(); });
   $('#btnRecBack').addEventListener('click', closeRec);
   const field = (id, key) => $('#' + id).addEventListener('input', () => { if (!CUR_REC) return; CUR_REC[key] = $('#' + id).value; saveRecSoon(CUR_REC); });
   field('r_no', 'no'); field('r_place', 'place'); field('r_lith', 'lith'); field('r_sd', 'sd'); field('r_memo', 'memo');
@@ -2206,6 +2546,8 @@ function init() {
   initUI();
   map.on('load', async () => {
     if (UI.three) set3D(true, { keepCam: true });
+    await loadLabels();
+    renderFitInfo();
     await restorePlan();
     await loadRecs();
     await handleHash();
@@ -2221,5 +2563,6 @@ window.__rotou = {
   get plan() { return PLAN; }, get recs() { return RECS; }, get ui() { return UI; }, get map() { return map; },
   runSearch, rescore, packPlan, unpackPlan, showQR, viewBox, selectCand, buildKML,
   get sync() { return SYNC; }, syncNow, fillPlaces, addressOf,
+  get labels() { return LABELS; }, setLabel, sampleAt, fitData, aucW, aucBoth, fitW, mergeLabels, saveLabels, hardOf,
 };
 init();

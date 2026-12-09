@@ -14,6 +14,8 @@
  *   path     … 徒歩道・橋の印（歩いて近づけるかの目安だけ）
  *   node     … 車道の線の端（交差点・行き止まり）の印。街なかの見分けに使う
  *   chanArea … 沢とみなす集水面積（m²）
+ *   geoIdx   … マスごとの地質（産総研シームレス地質図の凡例の番号＋1、0 は分からない）。読めなかったときは null
+ *   geoH     … 凡例ごとの硬さ（1 硬い岩・0.6 中くらい・0.2 軟らかい地層）
  */
 function ROTOU_WORKER() {
   'use strict';
@@ -42,6 +44,9 @@ function ROTOU_WORKER() {
         if (!G) throw new Error('NO_DATA');
         const r = score(m.opt);
         post(Object.assign({ cmd: 'scored' }, r), [r.heat.buffer]);
+      } else if (m.cmd === 'sample') {
+        if (!G) throw new Error('NO_DATA');
+        post({ cmd: 'sampled', pts: m.pts.map((p) => sampleAt(p[0], p[1])) });
       } else if (m.cmd === 'ping') {
         post({ cmd: 'pong', ready: !!G, key: G ? G.key : null });
       }
@@ -348,7 +353,7 @@ function ROTOU_WORKER() {
     G = {
       key: m.key, W, H, res, inner, iw, ih, elev, slope, acc,
       roadD: road.d, roadSrc: road.src, accD: pathD || road.d, chanD: ch.d, chanSrc: ch.src, water: m.water,
-      svD: sv.d, svSrc: sv.src, town,
+      svD: sv.d, svSrc: sv.src, town, geoIdx: m.geoIdx || null, geoH: m.geoH || null,
       rockD, earthD, seaD, mount, relief, B, bw, rrimImg,
       stats: { ms: Date.now() - t0, nChan, nSea, landFrac: nValid / (iw * ih), townFrac: nTown / n },
     };
@@ -366,6 +371,26 @@ function ROTOU_WORKER() {
     const u = downhill(x, y);
     if (!u) return 1;
     return ramp((u[0] * vx + u[1] * vy) / vl, 0, 0.5);
+  }
+  // 地質の硬さ。地質図のないマス（海・データなし）は中くらいとして扱う
+  function hardAt(i) {
+    const k = G.geoIdx ? G.geoIdx[i] : 0;
+    return k ? G.geoH[k - 1] : 0.6;
+  }
+  // 1 か所の手がかり（重みをかけない値、まわり 3 マスでいちばん強い値）。判定を読み込むときと試験に使う
+  function sampleAt(gx, gy) {
+    const { W, H } = G;
+    if (!(gx >= 0 && gy >= 0 && gx < W && gy < H)) return null;
+    const cu = new Float32Array(NC), raw = new Array(NC).fill(0);
+    for (let dy = -3; dy <= 3; dy++) {
+      for (let dx = -3; dx <= 3; dx++) {
+        const xx = gx + dx, yy = gy + dy;
+        if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
+        if (cueAt(yy * W + xx, cu)) for (let c = 0; c < NC; c++) if (cu[c] > raw[c]) raw[c] = cu[c];
+      }
+    }
+    const i = gy * W + gx;
+    return { raw, slope: G.slope[i], gh: G.geoIdx && G.geoIdx[i] ? hardAt(i) : null, geo: G.geoIdx ? G.geoIdx[i] - 1 : -1, vis: svVisible(i) };
   }
   // ストリートビューの道から見えそうなら 1、見えなければ 0
   function svVisible(i) {
@@ -454,6 +479,8 @@ function ROTOU_WORKER() {
     const w = opt.w;
     const wv = [w.cliff, w.cliff * 0.6, w.road, w.stream, w.sea, w.steep, w.town ?? 0];
     const thr = opt.thr;
+    // 地質：硬い岩ほど急な斜面が岩のまま立つ。点数に 1 − 重み ×（1 − 硬さ）をかける（硬い岩は 1 倍、軟らかい地層ほど下がる）
+    const wg = G.geoIdx ? (w.geo ?? 0) : 0;
     const sc = new Float32Array(iw * ih);
     const heat = new Uint8ClampedArray(iw * ih * 4);
     const cu = new Float32Array(NC);
@@ -467,7 +494,7 @@ function ROTOU_WORKER() {
         // 道路の切土（2）と街なかの斜面（6）は「道の上の削られた斜面」という同じ証拠なので、強いほうだけ使う
         for (let c = 0; c < NC; c++) if (c !== 2 && c !== 6) p *= 1 - wv[c] * cu[c];
         p *= 1 - Math.max(wv[2] * cu[2], wv[6] * cu[6]);
-        const s = 1 - p;
+        const s = (1 - p) * (wg ? 1 - wg * (1 - hardAt(i)) : 1);
         sc[k] = s;
         if (s >= thr) above++;
         if (s >= 0.25) {
@@ -539,12 +566,12 @@ function ROTOU_WORKER() {
       const gx = p.x + inner.x0, gy = p.y + inner.y0;
       const i = gy * W + gx;
       // 理由は、まわり 3 マスの中でいちばん強い値を使う（点の位置が 1 マスずれても説明が変わらないように）
-      const best = new Array(NC).fill(0);
+      const best = new Array(NC).fill(0), raw = new Array(NC).fill(0);
       for (let dy = -3; dy <= 3; dy++) {
         for (let dx = -3; dx <= 3; dx++) {
           const xx = gx + dx, yy = gy + dy;
           if (xx < inner.x0 || yy < inner.y0 || xx >= inner.x1 || yy >= inner.y1) continue;
-          if (cueAt(yy * W + xx, cu)) for (let c = 0; c < NC; c++) if (wv[c] * cu[c] > best[c]) best[c] = wv[c] * cu[c];
+          if (cueAt(yy * W + xx, cu)) for (let c = 0; c < NC; c++) { if (wv[c] * cu[c] > best[c]) best[c] = wv[c] * cu[c]; if (cu[c] > raw[c]) raw[c] = cu[c]; }
         }
       }
       // 道路：いちばん近い道路の点
@@ -572,7 +599,7 @@ function ROTOU_WORKER() {
         accD: ad < 5000 ? ad : null,
         svD: sx >= 0 ? svd : null, sx, sy, svVis: p.vis, town: G.town[i],
         x: gx, y: gy, score: sc[p.k], rankKey: p.rankKey, area: p.area,
-        cues: best,
+        cues: best, raw, geo: G.geoIdx ? G.geoIdx[i] - 1 : -1, gh: G.geoIdx && G.geoIdx[i] ? hardAt(i) : null,
         elev: G.elev[i], slope: G.slope[i], aspect: aspectAt(gx, gy),
         roadD: rd < 5000 ? rd : null, rx, ry, hRoad: hRoad === hRoad ? hRoad : null,
         chanA, chanD: cd, seaD: G.seaD[i] >= 1e8 ? null : G.seaD[i] * res, relief: G.relief[bi],

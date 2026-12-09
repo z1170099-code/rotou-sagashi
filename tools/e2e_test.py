@@ -123,6 +123,10 @@ def run_pc(br, base, photo):
     check(S, "色の地図が重なる", pg.evaluate("!!window.__rotou.map.getLayer('heat')"))
     ok_c = all(0 <= c["score"] <= 1 and len(c["cues"]) == 7 and c["elev"] == c["elev"] for c in plan["cands"])
     check(S, "候補の値がそろっている", ok_c)
+    gc = [c for c in plan["cands"] if not c.get("kept")]
+    geos = sorted({f"{c.get('geo')}（{c.get('gh')}）" for c in gc})
+    check(S, "候補に地質図の地質と硬さが入る", all(c.get("geo") and c.get("gh") in (0.2, 0.6, 1) and len(c.get("cr") or []) == 7 for c in gc)
+          and not plan["info"].get("geoFail"), " / ".join(geos)[:160])
     town = [c for c in plan["cands"] if c["cues"][6] >= 0.3]
     nvis = sum(1 for c in plan["cands"] if c.get("svVis"))
     check(S, "街なかの斜面の候補が出る", len(town) >= 1 and all(c.get("sv") for c in town), f"街なか {len(town)} 件・道から見える {nvis} 件")
@@ -150,6 +154,12 @@ def run_pc(br, base, photo):
     saved = pg.evaluate("JSON.parse(localStorage.getItem('rotou.plan.v1')).cands[0]")
     check(S, "★とメモが保存される", saved["status"] == "star" and saved["note"] == "試験のメモ")
     check(S, "マーカーに★の印", "st-star" in pg.get_attribute(f".mk.sel", "class"))
+    pg.click("#candJudge button[data-jd=rock]"); time.sleep(0.4)
+    pg.click("#candJudge button[data-jd=concrete]"); time.sleep(0.6)
+    labs = pg.evaluate("[...window.__rotou.labels.values()].filter(l => !l.del)")
+    det2 = pg.inner_text("#candDetail")
+    check(S, "ストリートビューの判定を残す（押し直すと書きかえ）", len(labs) == 1 and labs[0]["sv"] == "concrete" and len(labs[0]["f"]["c"]) == 7 and "地質図" in det2,
+          f"{[l['sv'] for l in labs]}・硬さ {labs[0]['f'].get('h') if labs else ''}")
 
     # 立体
     pg.click("#candDetail button[data-act='3d']"); time.sleep(4)
@@ -228,6 +238,8 @@ def run_pc(br, base, photo):
     cand2 = pg.evaluate(f"window.__rotou.plan.cands.find(c => c.id === '{rec['candId']}')")
     check(S, "記録の中身", rec["lith"] == "砂岩泥岩互層" and rec["sd"] == "N30E40SE" and rec["status"] == "covered" and len(rec["photos"]) == 1)
     check(S, "記録の結果が候補にうつる", cand2 and cand2["status"] == "covered")
+    lab = pg.evaluate(f"(() => {{ const c = window.__rotou.plan.cands.find(c => c.id === '{rec['candId']}'); return [...window.__rotou.labels.values()].filter(l => !l.del && Math.abs(l.lat - c.lat) < 1e-4 && Math.abs(l.lon - c.lon) < 1e-4).map(l => l.field); }})()")
+    check(S, "現地の結果も判定に入る", lab == ["covered"], str(lab))
     pg.click("#r_status button[data-v=outcrop]"); time.sleep(0.5)
     pg.click("#btnRecBack")
 
@@ -298,6 +310,7 @@ def run_pc(br, base, photo):
           f"場所 {ngrp} つ・「{p1}」：一覧 {nli}・地図 {nmk}・GeoJSON {len(fe)}")
     pg.select_option("#recPlace", "*"); time.sleep(0.5)
     pg.screenshot(path=os.path.join(OUT, "pc_08_places.png"))
+    nlab = pg.evaluate("window.__rotou.labels.size")
     bk = dl(pg, "#btnBackup", "backup.json")
     pg.click("#tabs button[data-tab=find]")
     ck = ET.parse(dl(pg, "#btnExpCandKML", "cand.kml")).getroot()
@@ -316,8 +329,27 @@ def run_pc(br, base, photo):
       const b = (await window.__rotou.unpackPlan(u.split('#p=')[1])).cands;
       const ok = a.length === b.length && a.every((c, i) => c.svVis === b[i].svVis && (c.svD ?? -1) === (b[i].svD ?? -1)
         && (!c.sv || (Math.abs(c.sv.lat - b[i].sv.lat) < 2e-5 && Math.abs(c.sv.lon - b[i].sv.lon) < 2e-5)) && c.cues.length === b[i].cues.length);
-      return [ok, a.filter(c => c.svVis).length, b.filter(c => c.svVis).length]; })""", url)
+      const okg = a.every((c, i) => (c.geo || '') === (b[i].geo || '') && (c.gh ?? null) === (b[i].gh ?? null) && (!c.cr || c.cr.every((v, j) => Math.abs(v - b[i].cr[j]) < 0.06)));
+      return [ok && okg, a.filter(c => c.svVis).length, b.filter(c => c.svVis).length]; })""", url)
     check(S, "QR で「道から見える」も送れる", rt[0], f"{rt[1]} → {rt[2]} 件")
+
+    # 判定から重みを計算する（硬い岩の弱い切土が岩、軟らかい地層の強い切土がコンクリート、という判定を作る）
+    pg.click("#tabs button[data-tab=find]")
+    if not pg.evaluate("document.querySelector('#opts').open"): pg.click("#opts summary")
+    pg.evaluate("""(async () => { const R = window.__rotou; const L = [];
+      for (let i = 0; i < 30; i++) { const pos = i < 10; const x = [0, 0, pos ? 0.5 + (i % 3) * 0.1 : 0.8 + (i % 3) * 0.1, 0, 0, 0, 0];
+        L.push({ id: 'ltest' + i, lat: 35 + i * 0.01, lon: 132.5, at: 1, sv: pos ? 'rock' : (i % 2 ? 'concrete' : 'veg'), field: null, f: { c: x, h: pos ? 1 : 0.2, sl: 45, v: 1, g: '' }, ver: 'test' }); }
+      R.mergeLabels(L); await R.saveLabels(); })()""")
+    pg.wait_for_selector("#btnFit:not([disabled])", timeout=5000)
+    pg.click("#btnFit"); pg.wait_for_selector("#btnFitUse", timeout=60000)
+    a = [float(pg.inner_text(s)) for s in ("#fitA0", "#fitA1", "#fitCV")]
+    g0 = pg.evaluate("window.__rotou.ui.opt.w.geo")
+    pg.locator("#fitOut").scroll_into_view_if_needed(); pg.screenshot(path=os.path.join(OUT, "pc_09_fit.png"))
+    pg.click("#btnFitUse"); time.sleep(1)
+    g1 = pg.evaluate("window.__rotou.ui.opt.w.geo")
+    check(S, "判定から重みを計算して使う", a[1] > a[0] and g1 > g0, f"AUC {a[0]} → {a[1]}（使わなかった判定で {a[2]}）・地質の重み {g0} → {g1}")
+    csvl = open(dl(pg, "#btnLabelsCSV", "labels.csv"), encoding="utf-8-sig").read().splitlines()
+    check(S, "判定の CSV", csvl[0].startswith("id,緯度,経度,ストリートビュー,現地") and len(csvl) >= 32, f"{len(csvl) - 1} 件・{csvl[0][:40]}")
     errs = errors_of(logs)
     check(S, "エラーなし", not errs, " / ".join(errs[:3]))
     ctx.close()
@@ -335,6 +367,8 @@ def run_pc(br, base, photo):
     s2 = p2g.evaluate("[window.__rotou.recs.length, window.__rotou.recs[0].photos.length, window.__rotou.plan ? window.__rotou.plan.cands.length : 0]")
     p2g.click("#recList li[data-id] >> nth=1"); time.sleep(1)
     s3 = p2g.evaluate("document.querySelector('#r_photos img') ? document.querySelector('#r_photos img').naturalWidth : 0")
+    nl2 = p2g.evaluate("window.__rotou.labels.size")
+    check("別の端末", "まるごと読み込みで判定も移る", nlab >= 1 and nl2 == nlab, f"{nlab} → {nl2} 件")
     check("別の端末", "まるごと読み込み（記録・写真・候補）", s2[0] == 2 and s2[1] == 1 and s2[2] == st[0] and s3 == 1600, f"{s2}・写真の幅 {s3}")
     ctx2.close()
     run_pc.qr_url = url
@@ -525,6 +559,13 @@ def run_sync(br, base, photo):
     pa.click("#btnSyncNow")
     pa.wait_for_function("window.__rotou.recs.length === 2", timeout=20000); pa.wait_for_timeout(300)
     st = pa.evaluate("[window.__rotou.recs.map(r => r.lith).join(','), window.__rotou.recs[0].memo, document.querySelectorAll('#recList li[data-id]').length, document.querySelectorAll('.mk-rec').length]")
+    pa.evaluate("window.__rotou.setLabel({lat: 35.4991, lon: 133.0531, slope: 50}, {sv: 'rock'})")
+    ok_l = wait_until(pa, lambda: "labels.json" in gh.files)
+    pb.evaluate("window.__rotou.syncNow()")
+    try: pb.wait_for_function("window.__rotou.labels.size === 1", timeout=20000)
+    except Exception: pass
+    lb = pb.evaluate("[...window.__rotou.labels.values()].map(l => l.sv)")
+    check(S, "判定もクラウドで届く", ok_l and lb == ["rock"], str(lb))
     check(S, "スマホの記録が PC にそのまま出る", ok and st[0] == "流紋岩,安山岩" and st[1] == "スマホで直した" and st[2] == 2 and st[3] == 2, str(st))
 
     # 圏外で書いた記録は、電波が戻ったら送られる
